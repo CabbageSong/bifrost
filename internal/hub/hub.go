@@ -383,7 +383,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isStaticAsset := strings.HasPrefix(cleanPath, "/plugins/") ||
+	isStaticAsset := cleanPath == "/plugins" ||
+		strings.HasPrefix(cleanPath, "/plugins/") ||
+		cleanPath == "/assets" ||
 		strings.HasPrefix(cleanPath, "/assets/") ||
 		filepath.Ext(cleanPath) != ""
 
