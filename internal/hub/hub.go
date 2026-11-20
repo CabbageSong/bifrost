@@ -383,16 +383,28 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isStaticAsset := cleanPath == "/plugins" ||
-		strings.HasPrefix(cleanPath, "/plugins/") ||
-		cleanPath == "/assets" ||
-		strings.HasPrefix(cleanPath, "/assets/") ||
-		filepath.Ext(cleanPath) != ""
+	// 判断并规范化静态资源请求路径（支持直接请求或带房间前缀的子路径如 /room_A/assets/... 或 /room_A/plugins/...）
+	rawURI := r.URL.RequestURI()
+	reqPath := r.URL.Path
+
+	isStaticAsset := strings.HasPrefix(reqPath, "/plugins") ||
+		strings.HasPrefix(reqPath, "/assets") ||
+		strings.Contains(reqPath, "/plugins/") ||
+		strings.Contains(reqPath, "/assets/") ||
+		filepath.Ext(reqPath) != ""
 
 	if isStaticAsset {
+		reqURI := rawURI
+		if idx := strings.Index(reqURI, "/plugins/"); idx > 0 {
+			reqURI = reqURI[idx:]
+		} else if idx := strings.Index(reqURI, "/assets/"); idx > 0 {
+			reqURI = reqURI[idx:]
+		}
+
 		// 1. 若指定了本地静态目录且文件存在，直接返回本地静态文件
 		if h.staticDir != "" {
-			localFile := filepath.Join(h.staticDir, strings.TrimPrefix(cleanPath, "/"))
+			cleanLocalPath := filepath.Clean(strings.Split(reqURI, "?")[0])
+			localFile := filepath.Join(h.staticDir, strings.TrimPrefix(cleanLocalPath, "/"))
 			if st, err := os.Stat(localFile); err == nil && !st.IsDir() {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -402,8 +414,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 2. 从内存缓存或在线 Host 拉取公共静态脚本 (/plugins/??... 或 /assets/*)
-		asset, err := h.fetchPublicAssetFromHost(r.URL.RequestURI())
+		asset, err := h.fetchPublicAssetFromHost(reqURI)
 		if err != nil || asset.Status != http.StatusOK {
+			st := 0
+			if asset != nil {
+				st = asset.Status
+			}
+			log.Printf("[STATIC ASSET 404] uri=%s hostErr=%v status=%d", reqURI, err, st)
 			http.NotFound(w, r)
 			return
 		}
@@ -422,22 +439,36 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. 房间入口路由：例如访问 https://xxx.com/room_A#token=123ABC
-	// #token=123ABC 仅留在浏览器端，Server 返回该房间（或默认）的 index.html
 	roomSeg := strings.Trim(strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")[0], " ")
+	if roomSeg == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(web.FallbackHTML)
+		return
+	}
+
+	rm := h.getRoom(roomSeg)
 	var htmlBytes []byte
-	if rm := h.getRoom(roomSeg); rm != nil {
+	var hostOnline bool
+	if rm != nil {
 		rm.mu.RLock()
 		htmlBytes = rm.indexHTML
+		hostOnline = rm.host != nil
 		rm.mu.RUnlock()
 	}
-	if len(htmlBytes) == 0 {
-		h.mu.RLock()
-		htmlBytes = h.defaultHTML
-		h.mu.RUnlock()
+
+	if !hostOnline || len(htmlBytes) == 0 {
+		// 该房间 Host 离线或尚未上报 index.html，展示等待界面
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(web.FallbackHTML)
+		return
 	}
-	if len(htmlBytes) == 0 {
-		htmlBytes = web.FallbackHTML
-	}
+
+	// 规范化 <base href="./"> 为 <base href="/">，避免子路径相对引用错位
+	htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

@@ -1,6 +1,9 @@
-bin/
 dist/
 /dsh-signal-server
 *.exe
 *.log
 .DS_Store
+
+# Include prebuilt AMD64 release and debug binaries
+!bin/
+!bin/**
