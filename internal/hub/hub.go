@@ -309,8 +309,8 @@ func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	role := q.Get("role")
 	roomID := q.Get("room")
-	if !validRoomRe.MatchString(roomID) {
-		http.Error(w, "Invalid room ID (1-64 alphanumeric, _, -)", http.StatusBadRequest)
+	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" {
+		http.Error(w, "Invalid room ID (1-64 alphanumeric, _, -; reserved keywords excluded)", http.StatusBadRequest)
 		return
 	}
 	if role != "host" && role != "client" {
@@ -665,8 +665,18 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		firstSeg = parts[0]
 	}
 
-	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/
-	if validRoomRe.MatchString(firstSeg) && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
+	rawURI := r.URL.RequestURI()
+	isStaticAsset := strings.HasPrefix(cleanPath, "/plugins") ||
+		strings.HasPrefix(cleanPath, "/assets") ||
+		strings.HasPrefix(cleanPath, "/static") ||
+		strings.Contains(cleanPath, "/plugins/") ||
+		strings.Contains(cleanPath, "/assets/") ||
+		strings.Contains(cleanPath, "/static/") ||
+		strings.Contains(rawURI, "??") ||
+		filepath.Ext(cleanPath) != ""
+
+	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/（排除静态资源路径）
+	if !isStaticAsset && validRoomRe.MatchString(firstSeg) && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
 		rm := h.getRoom(firstSeg)
 		var htmlBytes []byte
 		var hostOnline bool
