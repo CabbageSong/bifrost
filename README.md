@@ -1,22 +1,25 @@
-# dsh-webrtc-server
+# Starbase (dsh-webrtc-server)
 
-纯 Go 标准库编写的 `deepseek-harness` 公网静态网关与 `1:N` 房间 WebRTC 信令搭桥服务（**零 Node.js 依赖、零第三方 Go 包依赖**）。
+纯 Go 标准库编写的通用多服务 WebRTC 信令搭桥与静态资源网关服务（**零 Node.js 依赖、零第三方 Go 包依赖**）。
 
 ## 核心特性
 
-1. **纯 Go 原生编译**：仅依赖 Go 标准库，无需在服务器端安装 Node.js 或任何 `@deepseek-ai/*` 包。
-2. **零用户鉴权状态**：用户访问 `https://xxx.com/room_A#token=123ABC` 时，`#token=123ABC` 仅保留在浏览器本地，绝不发送给 Server；所有 Token 校验均由目标房间的 `Host` 完成。
-3. **1:N 房间自动注册与静态缓存**：
-   - 任意 `Host` 连接 `wss://xxx.com/_signal?role=host&room=room_A` 即可注册房间并上报脱敏的 `index.html` 启动壳。
-   - 浏览器请求 `/plugins/*` 或 `/assets/*` 时，Server 自动按需从在线 `Host` 拉取一次并在内存中长效缓存（`immutable`），也支持通过 `-static ./dist` 指定静态目录。
+1. **多元化服务支持（Decoupled Frontend）**：
+   - Server 本身不预置任何特定业务（如 DeepSeek Harness）的前端静态文件。
+   - 任何业务服务的 Host 在连接信令并注册房间时，动态提供各自的前端静态资源（支持启动时自动预热缓存与按需持久化），实现一套信令网关复用给多种 WebRTC 服务。
+2. **纯 Go 原生编译**：仅依赖 Go 标准库，体积小巧（~5MB），跨平台静态链接。
+3. **零用户鉴权泄露设计**：URL 中的 Hash Token（如 `#token=...`）保留在本地，信令阶段为端到端 P2P 协商，便于后续统一接入多服务鉴权。
+4. **单房间资源隔离与长效缓存**：
+   - 每个 Room 拥有独立的静态资源命名空间与缓存池，多房间、多服务互不干扰。
+   - 首次注册时自动发起单飞预热（singleflight pre-warm），减少客户端首屏冷启动等待。
 
 ## 编译与运行
 
 ```bash
-# 直接运行
-go run ./cmd/dsh-signal-server -addr :8080
+# 本地运行
+go run ./cmd/starbase -addr :8080
 
 # 编译为静态单二进制文件
 make build
-./bin/dsh-signal-server -addr :8080
+./bin/starbase -addr :8080
 ```

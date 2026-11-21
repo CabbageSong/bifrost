@@ -50,21 +50,29 @@ mkdir -p bin/release bin/debug
 # 1. Build Release Version
 echo "------------------------------------------------------------"
 echo ">>> Building Release binary (optimized, stripped)..."
-go build -trimpath -ldflags="-s -w" -o bin/release/dsh-signal-server ./cmd/dsh-signal-server
-cp -f bin/release/dsh-signal-server bin/dsh-signal-server
-cp -f bin/release/dsh-signal-server bin/dsh-signal-server-linux-amd64
+go build -trimpath -ldflags="-s -w" -o bin/release/starbase ./cmd/starbase
+cp -f bin/release/starbase bin/starbase
+cp -f bin/release/starbase bin/starbase-linux-amd64
+# Backward compatibility aliases
+cp -f bin/release/starbase bin/release/dsh-signal-server
+cp -f bin/release/starbase bin/dsh-signal-server
+cp -f bin/release/starbase bin/dsh-signal-server-linux-amd64
 
 # 2. Build Debug Version
 echo "------------------------------------------------------------"
 echo ">>> Building Debug binary (symbols & DWARF preserved, -N -l)..."
-go build -gcflags="all=-N -l" -o bin/debug/dsh-signal-server ./cmd/dsh-signal-server
-cp -f bin/debug/dsh-signal-server bin/dsh-signal-server-debug
-cp -f bin/debug/dsh-signal-server bin/dsh-signal-server-linux-amd64-debug
+go build -gcflags="all=-N -l" -o bin/debug/starbase ./cmd/starbase
+cp -f bin/debug/starbase bin/starbase-debug
+cp -f bin/debug/starbase bin/starbase-linux-amd64-debug
+# Backward compatibility aliases
+cp -f bin/debug/starbase bin/debug/dsh-signal-server
+cp -f bin/debug/starbase bin/dsh-signal-server-debug
+cp -f bin/debug/starbase bin/dsh-signal-server-linux-amd64-debug
 
 echo "============================================================"
 echo " Compilation Complete! Generated AMD64 Binaries:"
 echo "============================================================"
-ls -lh bin/release/dsh-signal-server bin/debug/dsh-signal-server bin/dsh-signal-server bin/dsh-signal-server-debug
+ls -lh bin/release/starbase bin/debug/starbase bin/starbase bin/starbase-debug
 
 echo "------------------------------------------------------------"
 echo " File Architecture Inspection:"

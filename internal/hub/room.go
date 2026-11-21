@@ -21,7 +21,7 @@ type SignalEnvelope struct {
 	Message        string          `json:"message,omitempty"`
 }
 
-// StaticAssetResponse is returned by a Host when the Go Server pulls an uncached public UI file (/plugins/*, /assets/*, or index.html).
+// StaticAssetResponse is returned by a Host when the Go Server pulls an uncached public UI file.
 type StaticAssetResponse struct {
 	Status      int    `json:"status"`
 	ContentType string `json:"contentType"`
@@ -37,11 +37,12 @@ type CachedAsset struct {
 	Body        []byte
 }
 
-// Room tracks one registered Host and its N signaling Clients.
+// Room tracks one registered Host, its N signaling Clients, its entry indexHTML, and its room-scoped asset cache.
 type Room struct {
-	ID        string
-	mu        sync.RWMutex
-	host      *ws.Conn
-	clients   map[string]*ws.Conn
-	indexHTML []byte
+	ID         string
+	mu         sync.RWMutex
+	host       *ws.Conn
+	clients    map[string]*ws.Conn
+	indexHTML  []byte
+	assetCache sync.Map // map[string]*CachedAsset (room-scoped asset cache)
 }

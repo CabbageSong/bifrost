@@ -1,12 +1,12 @@
-BINARY_NAME=dsh-signal-server
+BINARY_NAME=starbase
 
-.PHONY: build run clean docker
+.PHONY: build run clean
 
 build:
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/$(BINARY_NAME) ./cmd/dsh-signal-server
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/$(BINARY_NAME) ./cmd/starbase
 
 run:
-	go run ./cmd/dsh-signal-server -addr :8080
+	go run ./cmd/starbase -addr :8080
 
 clean:
 	rm -rf bin/

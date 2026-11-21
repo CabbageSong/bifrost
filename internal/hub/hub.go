@@ -6,10 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,8 +22,10 @@ import (
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
 )
 
-var validRoomRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-var assetURLRe = regexp.MustCompile(`(?:src|href)=["']([^"']+)["']`)
+var (
+	validRoomRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	assetURLRe  = regexp.MustCompile(`(?:src|href)=["']([^"']+)["']`)
+)
 
 type singleflightCall struct {
 	wg  sync.WaitGroup
@@ -61,13 +63,17 @@ func (g *singleflightGroup) Do(key string, fn func() (*CachedAsset, error)) (*Ca
 	return c.val, c.err
 }
 
+type DiskMeta struct {
+	Status      int    `json:"status"`
+	ContentType string `json:"contentType"`
+	Cache       string `json:"cache"`
+}
+
 type Hub struct {
 	mu          sync.RWMutex
 	rooms       map[string]*Room
 	staticDir   string
 	cacheDir    string
-	assetCache  sync.Map // map[string]*CachedAsset (caches immutable /plugins/* and /assets/*)
-	defaultHTML []byte   // cached sanitized index.html shell from the first registered Host
 	pendingReqs sync.Map // map[string]chan *StaticAssetResponse
 	seq         atomic.Uint64
 	sf          singleflightGroup
@@ -81,11 +87,6 @@ func NewHub(staticDir, cacheDir string) *Hub {
 	}
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0755)
-	}
-	if staticDir != "" {
-		if raw, err := os.ReadFile(filepath.Join(staticDir, "index.html")); err == nil {
-			h.defaultHTML = ensureBaseHref(raw)
-		}
 	}
 	return h
 }
@@ -117,20 +118,6 @@ func (h *Hub) getRoom(roomID string) *Room {
 	return h.rooms[roomID]
 }
 
-func (h *Hub) pickAnyOnlineHost() *ws.Conn {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for _, rm := range h.rooms {
-		rm.mu.RLock()
-		host := rm.host
-		rm.mu.RUnlock()
-		if host != nil {
-			return host
-		}
-	}
-	return nil
-}
-
 func (h *Hub) removeRoomIfEmpty(roomID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -144,6 +131,178 @@ func (h *Hub) removeRoomIfEmpty(roomID string) {
 	if empty {
 		delete(h.rooms, roomID)
 	}
+}
+
+func (h *Hub) diskPaths(roomID, requestURI string) (metaPath string, bodyPath string) {
+	if h.cacheDir == "" {
+		return "", ""
+	}
+	roomDir := filepath.Join(h.cacheDir, roomID)
+	_ = os.MkdirAll(roomDir, 0755)
+	hash := sha256.Sum256([]byte(requestURI))
+	key := hex.EncodeToString(hash[:])
+	return filepath.Join(roomDir, key+".meta"), filepath.Join(roomDir, key+".bin")
+}
+
+func (h *Hub) loadAssetFromDisk(roomID, requestURI string, rm *Room) *CachedAsset {
+	metaPath, bodyPath := h.diskPaths(roomID, requestURI)
+	if metaPath == "" {
+		return nil
+	}
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil
+	}
+	bodyBytes, err := os.ReadFile(bodyPath)
+	if err != nil {
+		return nil
+	}
+	var meta DiskMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return nil
+	}
+	asset := &CachedAsset{
+		Status:      meta.Status,
+		ContentType: meta.ContentType,
+		Cache:       meta.Cache,
+		Body:        bodyBytes,
+	}
+	rm.assetCache.Store(requestURI, asset)
+	return asset
+}
+
+func (h *Hub) saveAssetToDisk(roomID, requestURI string, asset *CachedAsset) {
+	metaPath, bodyPath := h.diskPaths(roomID, requestURI)
+	if metaPath == "" {
+		return
+	}
+	meta := DiskMeta{
+		Status:      asset.Status,
+		ContentType: asset.ContentType,
+		Cache:       asset.Cache,
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(metaPath, metaBytes, 0644)
+	_ = os.WriteFile(bodyPath, asset.Body, 0644)
+}
+
+func (h *Hub) fetchPublicAssetFromHost(rm *Room, requestURI string) (*CachedAsset, error) {
+	if cached, ok := rm.assetCache.Load(requestURI); ok {
+		return cached.(*CachedAsset), nil
+	}
+
+	if diskAsset := h.loadAssetFromDisk(rm.ID, requestURI, rm); diskAsset != nil {
+		return diskAsset, nil
+	}
+
+	sfKey := rm.ID + ":" + requestURI
+	return h.sf.Do(sfKey, func() (*CachedAsset, error) {
+		if cached, ok := rm.assetCache.Load(requestURI); ok {
+			return cached.(*CachedAsset), nil
+		}
+		if diskAsset := h.loadAssetFromDisk(rm.ID, requestURI, rm); diskAsset != nil {
+			return diskAsset, nil
+		}
+
+		rm.mu.RLock()
+		hostWs := rm.host
+		rm.mu.RUnlock()
+		if hostWs == nil {
+			return nil, fmt.Errorf("host for room %s is offline", rm.ID)
+		}
+
+		reqID := fmt.Sprintf("a_%d", h.seq.Add(1))
+		ch := make(chan *StaticAssetResponse, 1)
+		h.pendingReqs.Store(reqID, ch)
+		defer h.pendingReqs.Delete(reqID)
+
+		payload, _ := json.Marshal(map[string]string{"path": requestURI})
+		if err := hostWs.WriteJSON(SignalEnvelope{
+			Type:    "static:req",
+			ReqID:   reqID,
+			Payload: payload,
+		}); err != nil {
+			return nil, err
+		}
+
+		select {
+		case res := <-ch:
+			rawBytes, err := base64.StdEncoding.DecodeString(res.BodyBase64)
+			if err != nil {
+				return nil, err
+			}
+			asset := &CachedAsset{
+				Status:      res.Status,
+				ContentType: res.ContentType,
+				Cache:       res.Cache,
+				Body:        rawBytes,
+			}
+			if res.Status == http.StatusOK {
+				if asset.Cache == "" || strings.Contains(asset.Cache, "no-cache") {
+					asset.Cache = "public, max-age=31536000, immutable"
+				}
+				rm.assetCache.Store(requestURI, asset)
+				h.saveAssetToDisk(rm.ID, requestURI, asset)
+			}
+			return asset, nil
+		case <-time.After(60 * time.Second):
+			return nil, fmt.Errorf("timeout fetching %s from host of room %s", requestURI, rm.ID)
+		}
+	})
+}
+
+func (h *Hub) prewarmAssetsFromHTML(roomID string, hostWs *ws.Conn, htmlContent string) {
+	rm := h.getRoom(roomID)
+	if rm == nil {
+		return
+	}
+
+	matches := assetURLRe.FindAllStringSubmatch(htmlContent, -1)
+	if len(matches) == 0 {
+		return
+	}
+
+	seen := make(map[string]bool)
+	var uris []string
+
+	for _, m := range matches {
+		raw := strings.TrimSpace(m[1])
+		raw = strings.ReplaceAll(raw, "&amp;", "&")
+		if strings.HasPrefix(raw, "./") {
+			raw = "/" + strings.TrimPrefix(raw, "./")
+		} else if !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") && !strings.HasPrefix(raw, "//") {
+			raw = "/" + raw
+		}
+		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "//") {
+			continue
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			uris = append(uris, raw)
+		}
+	}
+
+	log.Printf("[PRE-WARM] Room %s: starting pre-warm of %d static assets from Host", roomID, len(uris))
+	for _, u := range uris {
+		if _, ok := rm.assetCache.Load(u); ok {
+			continue
+		}
+		if h.loadAssetFromDisk(roomID, u, rm) != nil {
+			log.Printf("[PRE-WARM DISK] Room %s loaded from disk cache: %s", roomID, u)
+			continue
+		}
+		log.Printf("[PRE-WARM PULL] Room %s pulling asset from host: %s", roomID, u)
+		_, err := h.fetchPublicAssetFromHost(rm, u)
+		if err != nil {
+			log.Printf("[PRE-WARM ERROR] Room %s failed to prewarm %s: %v", roomID, u, err)
+		} else {
+			log.Printf("[PRE-WARM OK] Room %s cached asset: %s", roomID, u)
+		}
+	}
+	log.Printf("[PRE-WARM] Room %s completed pre-warm", roomID)
 }
 
 func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
@@ -240,27 +399,79 @@ func (h *Hub) serveHost(roomID string, conn *ws.Conn) {
 			continue
 		}
 
-		// 1. Host 主动上报或响应静态 UI 壳与公共脚本（免去 Server 端运行任何 Node.js 导出脚本）
+		// 1. Host 上报入口 HTML (支持直接携带静态文件包或触发后台按需预热)
 		if env.Type == "static:index" && len(env.Payload) > 0 {
 			var body struct {
-				HTML string `json:"html"`
+				HTML  string `json:"html"`
+				Files []struct {
+					Path        string `json:"path"`
+					ContentType string `json:"contentType"`
+					Cache       string `json:"cache"`
+					BodyBase64  string `json:"bodyBase64"`
+				} `json:"files,omitempty"`
 			}
 			if json.Unmarshal(env.Payload, &body) == nil && body.HTML != "" {
 				sanitized := ensureBaseHref([]byte(body.HTML))
 				rm.mu.Lock()
 				rm.indexHTML = sanitized
 				rm.mu.Unlock()
-				h.mu.Lock()
-				if len(h.defaultHTML) == 0 {
-					h.defaultHTML = sanitized
-				}
-				h.mu.Unlock()
 
-				go h.prewarmAssetsFromHTML(body.HTML)
+				// 若 Host 在注册时直接全量推送静态文件
+				for _, f := range body.Files {
+					if f.Path == "" || f.BodyBase64 == "" {
+						continue
+					}
+					rawBytes, err := base64.StdEncoding.DecodeString(f.BodyBase64)
+					if err == nil {
+						asset := &CachedAsset{
+							Status:      http.StatusOK,
+							ContentType: f.ContentType,
+							Cache:       "public, max-age=31536000, immutable",
+							Body:        rawBytes,
+						}
+						rm.assetCache.Store(f.Path, asset)
+						h.saveAssetToDisk(roomID, f.Path, asset)
+					}
+				}
+
+				// 触发后台静态资源主动预热 (Pre-warm)，从该房间 Host 依次拉取
+				go h.prewarmAssetsFromHTML(roomID, conn, body.HTML)
 			}
 			continue
 		}
 
+		// 2. Host 批量推送静态文件
+		if env.Type == "static:files" && len(env.Payload) > 0 {
+			var body struct {
+				Files []struct {
+					Path        string `json:"path"`
+					ContentType string `json:"contentType"`
+					Cache       string `json:"cache"`
+					BodyBase64  string `json:"bodyBase64"`
+				} `json:"files"`
+			}
+			if json.Unmarshal(env.Payload, &body) == nil {
+				for _, f := range body.Files {
+					if f.Path == "" || f.BodyBase64 == "" {
+						continue
+					}
+					rawBytes, err := base64.StdEncoding.DecodeString(f.BodyBase64)
+					if err == nil {
+						asset := &CachedAsset{
+							Status:      http.StatusOK,
+							ContentType: f.ContentType,
+							Cache:       "public, max-age=31536000, immutable",
+							Body:        rawBytes,
+						}
+						rm.assetCache.Store(f.Path, asset)
+						h.saveAssetToDisk(roomID, f.Path, asset)
+					}
+				}
+			}
+			continue
+		}
+
+		// 3. Host 响应静态资源按需拉取请求
 		if env.Type == "static:res" && env.ReqID != "" {
 			if chAny, ok := h.pendingReqs.Load(env.ReqID); ok {
 				var res StaticAssetResponse
@@ -271,7 +482,7 @@ func (h *Hub) serveHost(roomID string, conn *ws.Conn) {
 			continue
 		}
 
-		// 2. 向房间内的目标 Client 盲转 WebRTC 信令 (webrtc:answer / webrtc:ice / webrtc:reject)
+		// 4. 向房间内的目标 Client 转发 WebRTC 信令 (webrtc:answer / webrtc:ice / webrtc:reject 等)
 		if env.TargetClientID != "" {
 			rm.mu.RLock()
 			target := rm.clients[env.TargetClientID]
@@ -363,189 +574,61 @@ func (h *Hub) serveClient(roomID string, conn *ws.Conn) {
 	}
 }
 
-type DiskMeta struct {
-	Status      int    `json:"status"`
-	ContentType string `json:"contentType"`
-	Cache       string `json:"cache"`
-}
+// resolveRoom determines which room an incoming asset request belongs to.
+// Supports path prefix (/room_A/...), query (?room=room_A), Referer, Cookie, and single-room fallback.
+func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 
-func (h *Hub) diskPaths(requestURI string) (metaPath string, bodyPath string) {
-	if h.cacheDir == "" {
-		return "", ""
-	}
-	hash := sha256.Sum256([]byte(requestURI))
-	key := hex.EncodeToString(hash[:])
-	return filepath.Join(h.cacheDir, key+".meta"), filepath.Join(h.cacheDir, key+".bin")
-}
+	cleanPath := filepath.Clean(r.URL.Path)
+	rawURI := r.URL.RequestURI()
+	parts := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
 
-func (h *Hub) loadAssetFromDisk(requestURI string) *CachedAsset {
-	metaPath, bodyPath := h.diskPaths(requestURI)
-	if metaPath == "" {
-		return nil
-	}
-	metaBytes, err := os.ReadFile(metaPath)
-	if err != nil {
-		return nil
-	}
-	bodyBytes, err := os.ReadFile(bodyPath)
-	if err != nil {
-		return nil
-	}
-	var meta DiskMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		return nil
-	}
-	asset := &CachedAsset{
-		Status:      meta.Status,
-		ContentType: meta.ContentType,
-		Cache:       meta.Cache,
-		Body:        bodyBytes,
-	}
-	h.assetCache.Store(requestURI, asset)
-	return asset
-}
-
-func (h *Hub) saveAssetToDisk(requestURI string, asset *CachedAsset) {
-	metaPath, bodyPath := h.diskPaths(requestURI)
-	if metaPath == "" {
-		return
-	}
-	meta := DiskMeta{
-		Status:      asset.Status,
-		ContentType: asset.ContentType,
-		Cache:       asset.Cache,
-	}
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(metaPath, metaBytes, 0644)
-	_ = os.WriteFile(bodyPath, asset.Body, 0644)
-}
-
-func (h *Hub) prewarmAssetsFromHTML(htmlContent string) {
-	matches := assetURLRe.FindAllStringSubmatch(htmlContent, -1)
-	if len(matches) == 0 {
-		return
-	}
-
-	seen := make(map[string]bool)
-	var uris []string
-
-	for _, m := range matches {
-		raw := strings.TrimSpace(m[1])
-		raw = strings.ReplaceAll(raw, "&amp;", "&")
-		if strings.HasPrefix(raw, "./") {
-			raw = "/" + strings.TrimPrefix(raw, "./")
-		} else if !strings.HasPrefix(raw, "/") && (strings.HasPrefix(raw, "plugins/") || strings.HasPrefix(raw, "assets/")) {
-			raw = "/" + raw
-		}
-		if !strings.HasPrefix(raw, "/plugins") && !strings.HasPrefix(raw, "/assets") && filepath.Ext(raw) == "" {
-			continue
-		}
-		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "//") {
-			continue
-		}
-		if !seen[raw] {
-			seen[raw] = true
-			uris = append(uris, raw)
-		}
-	}
-
-	// 优先预热关键 bootstrap 模块 (@deepseek-ai/dsh-client-modules)，再预热其余大体积资源
-	var bootstrapURIs []string
-	var otherURIs []string
-	for _, u := range uris {
-		if strings.Contains(u, "dsh-client-modules") {
-			bootstrapURIs = append(bootstrapURIs, u)
-		} else {
-			otherURIs = append(otherURIs, u)
-		}
-	}
-	sortedURIs := append(bootstrapURIs, otherURIs...)
-
-	log.Printf("[PRE-WARM] Starting pre-warm of %d static assets from registered Host", len(sortedURIs))
-	for _, u := range sortedURIs {
-		if _, ok := h.assetCache.Load(u); ok {
-			continue
-		}
-		if h.loadAssetFromDisk(u) != nil {
-			log.Printf("[PRE-WARM DISK] Loaded from disk cache: %s", u)
-			continue
-		}
-		log.Printf("[PRE-WARM PULL] Pulling asset from host: %s", u)
-		_, err := h.fetchPublicAssetFromHost(u)
-		if err != nil {
-			log.Printf("[PRE-WARM ERROR] Failed to prewarm %s: %v", u, err)
-		} else {
-			log.Printf("[PRE-WARM OK] Cached asset: %s", u)
-		}
-	}
-	log.Printf("[PRE-WARM] Completed pre-warm for registered Host")
-}
-
-// fetchPublicAssetFromHost pulls an anonymous static asset (/plugins/* or /assets/*) from an online Host
-// and caches immutable responses in Go memory and disk so the Server requires zero Node.js build steps.
-func (h *Hub) fetchPublicAssetFromHost(requestURI string) (*CachedAsset, error) {
-	if cached, ok := h.assetCache.Load(requestURI); ok {
-		return cached.(*CachedAsset), nil
-	}
-
-	if diskAsset := h.loadAssetFromDisk(requestURI); diskAsset != nil {
-		return diskAsset, nil
-	}
-
-	return h.sf.Do(requestURI, func() (*CachedAsset, error) {
-		if cached, ok := h.assetCache.Load(requestURI); ok {
-			return cached.(*CachedAsset), nil
-		}
-		if diskAsset := h.loadAssetFromDisk(requestURI); diskAsset != nil {
-			return diskAsset, nil
-		}
-
-		hostWs := h.pickAnyOnlineHost()
-		if hostWs == nil {
-			return nil, errors.New("no online host available to serve static asset")
-		}
-
-		reqID := fmt.Sprintf("a_%d", h.seq.Add(1))
-		ch := make(chan *StaticAssetResponse, 1)
-		h.pendingReqs.Store(reqID, ch)
-		defer h.pendingReqs.Delete(reqID)
-
-		payload, _ := json.Marshal(map[string]string{"path": requestURI})
-		if err := hostWs.WriteJSON(SignalEnvelope{
-			Type:    "static:req",
-			ReqID:   reqID,
-			Payload: payload,
-		}); err != nil {
-			return nil, err
-		}
-
-		select {
-		case res := <-ch:
-			rawBytes, err := base64.StdEncoding.DecodeString(res.BodyBase64)
-			if err != nil {
-				return nil, err
+	// 1. Path prefix: e.g. /room_A/...
+	if len(parts) > 0 && validRoomRe.MatchString(parts[0]) {
+		if rm, ok := h.rooms[parts[0]]; ok {
+			subURI := strings.TrimPrefix(rawURI, "/"+parts[0])
+			if !strings.HasPrefix(subURI, "/") {
+				subURI = "/" + subURI
 			}
-			asset := &CachedAsset{
-				Status:      res.Status,
-				ContentType: res.ContentType,
-				Cache:       res.Cache,
-				Body:        rawBytes,
-			}
-			if res.Status == http.StatusOK {
-				if asset.Cache == "" || strings.Contains(asset.Cache, "no-cache") {
-					asset.Cache = "public, max-age=31536000, immutable"
+			return rm, subURI
+		}
+	}
+
+	// 2. Query param: ?room=room_A
+	if qRoom := r.URL.Query().Get("room"); qRoom != "" && validRoomRe.MatchString(qRoom) {
+		if rm, ok := h.rooms[qRoom]; ok {
+			return rm, rawURI
+		}
+	}
+
+	// 3. Referer header: e.g. Referer: https://domain/room_A
+	if ref := r.Header.Get("Referer"); ref != "" {
+		if u, err := url.Parse(ref); err == nil {
+			refParts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+			if len(refParts) > 0 && validRoomRe.MatchString(refParts[0]) {
+				if rm, ok := h.rooms[refParts[0]]; ok {
+					return rm, rawURI
 				}
-				h.assetCache.Store(requestURI, asset)
-				h.saveAssetToDisk(requestURI, asset)
 			}
-			return asset, nil
-		case <-time.After(60 * time.Second):
-			return nil, errors.New("timeout fetching static asset from host")
 		}
-	})
+	}
+
+	// 4. Cookie: starbase_room=room_A
+	if cookie, err := r.Cookie("starbase_room"); err == nil && validRoomRe.MatchString(cookie.Value) {
+		if rm, ok := h.rooms[cookie.Value]; ok {
+			return rm, rawURI
+		}
+	}
+
+	// 5. If exactly 1 room exists, fallback to it
+	if len(h.rooms) == 1 {
+		for _, rm := range h.rooms {
+			return rm, rawURI
+		}
+	}
+
+	return nil, rawURI
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -559,7 +642,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		roomCount := len(h.rooms)
 		h.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"activeRooms":%d}`, roomCount)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"server":"starbase","activeRooms":%d}`, roomCount)
 		return
 	}
 
@@ -568,98 +651,100 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 判断并规范化静态资源请求路径（支持直接请求或带房间前缀的子路径如 /room_A/assets/... 或 /room_A/plugins/...）
-	rawURI := r.URL.RequestURI()
-	reqPath := r.URL.Path
+	if cleanPath == "/" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(web.FallbackHTML)
+		return
+	}
 
-	isStaticAsset := strings.HasPrefix(reqPath, "/plugins") ||
-		strings.HasPrefix(reqPath, "/assets") ||
-		strings.Contains(reqPath, "/plugins/") ||
-		strings.Contains(reqPath, "/assets/") ||
-		filepath.Ext(reqPath) != ""
+	parts := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
+	firstSeg := ""
+	if len(parts) > 0 {
+		firstSeg = parts[0]
+	}
 
-	if isStaticAsset {
-		reqURI := rawURI
-		if idx := strings.Index(reqURI, "/plugins/"); idx > 0 {
-			reqURI = reqURI[idx:]
-		} else if idx := strings.Index(reqURI, "/assets/"); idx > 0 {
-			reqURI = reqURI[idx:]
+	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/
+	if validRoomRe.MatchString(firstSeg) && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
+		rm := h.getRoom(firstSeg)
+		var htmlBytes []byte
+		var hostOnline bool
+		if rm != nil {
+			rm.mu.RLock()
+			htmlBytes = rm.indexHTML
+			hostOnline = rm.host != nil
+			rm.mu.RUnlock()
 		}
 
-		// 1. 若指定了本地静态目录且文件存在，直接返回本地静态文件
-		if h.staticDir != "" {
-			cleanLocalPath := filepath.Clean(strings.Split(reqURI, "?")[0])
-			localFile := filepath.Join(h.staticDir, strings.TrimPrefix(cleanLocalPath, "/"))
-			if st, err := os.Stat(localFile); err == nil && !st.IsDir() {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				w.Header().Set("X-Content-Type-Options", "nosniff")
-				http.ServeFile(w, r, localFile)
-				return
-			}
-		}
-
-		// 2. 从内存缓存或在线 Host 拉取公共静态脚本 (/plugins/??... 或 /assets/*)
-		asset, err := h.fetchPublicAssetFromHost(reqURI)
-		if err != nil || asset.Status != http.StatusOK {
-			st := 0
-			if asset != nil {
-				st = asset.Status
-			}
-			log.Printf("[STATIC ASSET 404] uri=%s hostErr=%v status=%d", reqURI, err, st)
-			http.NotFound(w, r)
+		if !hostOnline || len(htmlBytes) == 0 {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(web.FallbackHTML)
 			return
 		}
-		if asset.ContentType != "" {
-			w.Header().Set("Content-Type", asset.ContentType)
-		}
-		if asset.Cache != "" {
-			w.Header().Set("Cache-Control", asset.Cache)
-		}
+
+		// 设置 Cookie 以便该标签页后续发起的同源静态资源自动归属到当前房间
+		http.SetCookie(w, &http.Cookie{
+			Name:     "starbase_room",
+			Value:    firstSeg,
+			Path:     "/",
+			SameSite: http.SameSiteLaxMode,
+		})
+
+		htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(asset.Status)
+		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
-			_, _ = w.Write(asset.Body)
+			_, _ = w.Write(htmlBytes)
 		}
 		return
 	}
 
-	// 3. 房间入口路由：例如访问 https://xxx.com/room_A#token=123ABC
-	roomSeg := strings.Trim(strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")[0], " ")
-	if roomSeg == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(web.FallbackHTML)
+	// 其余请求均作为对应房间的前端静态资源请求 (/assets/*, /plugins/*, 各种静态脚本/图片等)
+	rm, assetURI := h.resolveRoom(r)
+	if rm == nil {
+		log.Printf("[STATIC ASSET 404] No room associated for uri=%s", r.URL.RequestURI())
+		http.NotFound(w, r)
 		return
 	}
 
-	rm := h.getRoom(roomSeg)
-	var htmlBytes []byte
-	var hostOnline bool
-	if rm != nil {
-		rm.mu.RLock()
-		htmlBytes = rm.indexHTML
-		hostOnline = rm.host != nil
-		rm.mu.RUnlock()
+	// 1. 本地静态目录覆盖（若指定）
+	if h.staticDir != "" {
+		cleanLocalPath := filepath.Clean(strings.Split(assetURI, "?")[0])
+		localFile := filepath.Join(h.staticDir, strings.TrimPrefix(cleanLocalPath, "/"))
+		if st, err := os.Stat(localFile); err == nil && !st.IsDir() {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeFile(w, r, localFile)
+			return
+		}
 	}
 
-	if !hostOnline || len(htmlBytes) == 0 {
-		// 该房间 Host 离线或尚未上报 index.html，展示等待界面
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(web.FallbackHTML)
+	// 2. 从该房间专属缓存或在线 Host 拉取前端静态文件
+	asset, err := h.fetchPublicAssetFromHost(rm, assetURI)
+	if err != nil || asset.Status != http.StatusOK {
+		st := 0
+		if asset != nil {
+			st = asset.Status
+		}
+		log.Printf("[STATIC ASSET 404] room=%s uri=%s err=%v status=%d", rm.ID, assetURI, err, st)
+		http.NotFound(w, r)
 		return
 	}
 
-	// 规范化 <base href="./"> 为 <base href="/">，避免子路径相对引用错位
-	htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	if asset.ContentType != "" {
+		w.Header().Set("Content-Type", asset.ContentType)
+	}
+	if asset.Cache != "" {
+		w.Header().Set("Cache-Control", asset.Cache)
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(asset.Status)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(htmlBytes)
+		_, _ = w.Write(asset.Body)
 	}
 }
