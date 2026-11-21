@@ -2,7 +2,9 @@ package hub
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,21 +23,64 @@ import (
 )
 
 var validRoomRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var assetURLRe = regexp.MustCompile(`(?:src|href)=["']([^"']+)["']`)
+
+type singleflightCall struct {
+	wg  sync.WaitGroup
+	val *CachedAsset
+	err error
+}
+
+type singleflightGroup struct {
+	mu sync.Mutex
+	m  map[string]*singleflightCall
+}
+
+func (g *singleflightGroup) Do(key string, fn func() (*CachedAsset, error)) (*CachedAsset, error) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*singleflightCall)
+	}
+	if c, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		return c.val, c.err
+	}
+	c := new(singleflightCall)
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock()
+
+	c.val, c.err = fn()
+	c.wg.Done()
+
+	g.mu.Lock()
+	delete(g.m, key)
+	g.mu.Unlock()
+
+	return c.val, c.err
+}
 
 type Hub struct {
 	mu          sync.RWMutex
 	rooms       map[string]*Room
 	staticDir   string
+	cacheDir    string
 	assetCache  sync.Map // map[string]*CachedAsset (caches immutable /plugins/* and /assets/*)
 	defaultHTML []byte   // cached sanitized index.html shell from the first registered Host
 	pendingReqs sync.Map // map[string]chan *StaticAssetResponse
 	seq         atomic.Uint64
+	sf          singleflightGroup
 }
 
-func NewHub(staticDir string) *Hub {
+func NewHub(staticDir, cacheDir string) *Hub {
 	h := &Hub{
 		rooms:     make(map[string]*Room),
 		staticDir: staticDir,
+		cacheDir:  cacheDir,
+	}
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0755)
 	}
 	if staticDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(staticDir, "index.html")); err == nil {
@@ -210,6 +255,8 @@ func (h *Hub) serveHost(roomID string, conn *ws.Conn) {
 					h.defaultHTML = sanitized
 				}
 				h.mu.Unlock()
+
+				go h.prewarmAssetsFromHTML(body.HTML)
 			}
 			continue
 		}
@@ -316,51 +363,189 @@ func (h *Hub) serveClient(roomID string, conn *ws.Conn) {
 	}
 }
 
+type DiskMeta struct {
+	Status      int    `json:"status"`
+	ContentType string `json:"contentType"`
+	Cache       string `json:"cache"`
+}
+
+func (h *Hub) diskPaths(requestURI string) (metaPath string, bodyPath string) {
+	if h.cacheDir == "" {
+		return "", ""
+	}
+	hash := sha256.Sum256([]byte(requestURI))
+	key := hex.EncodeToString(hash[:])
+	return filepath.Join(h.cacheDir, key+".meta"), filepath.Join(h.cacheDir, key+".bin")
+}
+
+func (h *Hub) loadAssetFromDisk(requestURI string) *CachedAsset {
+	metaPath, bodyPath := h.diskPaths(requestURI)
+	if metaPath == "" {
+		return nil
+	}
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil
+	}
+	bodyBytes, err := os.ReadFile(bodyPath)
+	if err != nil {
+		return nil
+	}
+	var meta DiskMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return nil
+	}
+	asset := &CachedAsset{
+		Status:      meta.Status,
+		ContentType: meta.ContentType,
+		Cache:       meta.Cache,
+		Body:        bodyBytes,
+	}
+	h.assetCache.Store(requestURI, asset)
+	return asset
+}
+
+func (h *Hub) saveAssetToDisk(requestURI string, asset *CachedAsset) {
+	metaPath, bodyPath := h.diskPaths(requestURI)
+	if metaPath == "" {
+		return
+	}
+	meta := DiskMeta{
+		Status:      asset.Status,
+		ContentType: asset.ContentType,
+		Cache:       asset.Cache,
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(metaPath, metaBytes, 0644)
+	_ = os.WriteFile(bodyPath, asset.Body, 0644)
+}
+
+func (h *Hub) prewarmAssetsFromHTML(htmlContent string) {
+	matches := assetURLRe.FindAllStringSubmatch(htmlContent, -1)
+	if len(matches) == 0 {
+		return
+	}
+
+	seen := make(map[string]bool)
+	var uris []string
+
+	for _, m := range matches {
+		raw := strings.TrimSpace(m[1])
+		raw = strings.ReplaceAll(raw, "&amp;", "&")
+		if strings.HasPrefix(raw, "./") {
+			raw = "/" + strings.TrimPrefix(raw, "./")
+		} else if !strings.HasPrefix(raw, "/") && (strings.HasPrefix(raw, "plugins/") || strings.HasPrefix(raw, "assets/")) {
+			raw = "/" + raw
+		}
+		if !strings.HasPrefix(raw, "/plugins") && !strings.HasPrefix(raw, "/assets") && filepath.Ext(raw) == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "//") {
+			continue
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			uris = append(uris, raw)
+		}
+	}
+
+	// 优先预热关键 bootstrap 模块 (@deepseek-ai/dsh-client-modules)，再预热其余大体积资源
+	var bootstrapURIs []string
+	var otherURIs []string
+	for _, u := range uris {
+		if strings.Contains(u, "dsh-client-modules") {
+			bootstrapURIs = append(bootstrapURIs, u)
+		} else {
+			otherURIs = append(otherURIs, u)
+		}
+	}
+	sortedURIs := append(bootstrapURIs, otherURIs...)
+
+	log.Printf("[PRE-WARM] Starting pre-warm of %d static assets from registered Host", len(sortedURIs))
+	for _, u := range sortedURIs {
+		if _, ok := h.assetCache.Load(u); ok {
+			continue
+		}
+		if h.loadAssetFromDisk(u) != nil {
+			log.Printf("[PRE-WARM DISK] Loaded from disk cache: %s", u)
+			continue
+		}
+		log.Printf("[PRE-WARM PULL] Pulling asset from host: %s", u)
+		_, err := h.fetchPublicAssetFromHost(u)
+		if err != nil {
+			log.Printf("[PRE-WARM ERROR] Failed to prewarm %s: %v", u, err)
+		} else {
+			log.Printf("[PRE-WARM OK] Cached asset: %s", u)
+		}
+	}
+	log.Printf("[PRE-WARM] Completed pre-warm for registered Host")
+}
+
 // fetchPublicAssetFromHost pulls an anonymous static asset (/plugins/* or /assets/*) from an online Host
-// and caches immutable responses in Go memory so the Server requires zero Node.js build steps.
+// and caches immutable responses in Go memory and disk so the Server requires zero Node.js build steps.
 func (h *Hub) fetchPublicAssetFromHost(requestURI string) (*CachedAsset, error) {
 	if cached, ok := h.assetCache.Load(requestURI); ok {
 		return cached.(*CachedAsset), nil
 	}
 
-	hostWs := h.pickAnyOnlineHost()
-	if hostWs == nil {
-		return nil, errors.New("no online host available to serve static asset")
+	if diskAsset := h.loadAssetFromDisk(requestURI); diskAsset != nil {
+		return diskAsset, nil
 	}
 
-	reqID := fmt.Sprintf("a_%d", h.seq.Add(1))
-	ch := make(chan *StaticAssetResponse, 1)
-	h.pendingReqs.Store(reqID, ch)
-	defer h.pendingReqs.Delete(reqID)
+	return h.sf.Do(requestURI, func() (*CachedAsset, error) {
+		if cached, ok := h.assetCache.Load(requestURI); ok {
+			return cached.(*CachedAsset), nil
+		}
+		if diskAsset := h.loadAssetFromDisk(requestURI); diskAsset != nil {
+			return diskAsset, nil
+		}
 
-	payload, _ := json.Marshal(map[string]string{"path": requestURI})
-	if err := hostWs.WriteJSON(SignalEnvelope{
-		Type:    "static:req",
-		ReqID:   reqID,
-		Payload: payload,
-	}); err != nil {
-		return nil, err
-	}
+		hostWs := h.pickAnyOnlineHost()
+		if hostWs == nil {
+			return nil, errors.New("no online host available to serve static asset")
+		}
 
-	select {
-	case res := <-ch:
-		rawBytes, err := base64.StdEncoding.DecodeString(res.BodyBase64)
-		if err != nil {
+		reqID := fmt.Sprintf("a_%d", h.seq.Add(1))
+		ch := make(chan *StaticAssetResponse, 1)
+		h.pendingReqs.Store(reqID, ch)
+		defer h.pendingReqs.Delete(reqID)
+
+		payload, _ := json.Marshal(map[string]string{"path": requestURI})
+		if err := hostWs.WriteJSON(SignalEnvelope{
+			Type:    "static:req",
+			ReqID:   reqID,
+			Payload: payload,
+		}); err != nil {
 			return nil, err
 		}
-		asset := &CachedAsset{
-			Status:      res.Status,
-			ContentType: res.ContentType,
-			Cache:       res.Cache,
-			Body:        rawBytes,
+
+		select {
+		case res := <-ch:
+			rawBytes, err := base64.StdEncoding.DecodeString(res.BodyBase64)
+			if err != nil {
+				return nil, err
+			}
+			asset := &CachedAsset{
+				Status:      res.Status,
+				ContentType: res.ContentType,
+				Cache:       res.Cache,
+				Body:        rawBytes,
+			}
+			if res.Status == http.StatusOK {
+				if asset.Cache == "" || strings.Contains(asset.Cache, "no-cache") {
+					asset.Cache = "public, max-age=31536000, immutable"
+				}
+				h.assetCache.Store(requestURI, asset)
+				h.saveAssetToDisk(requestURI, asset)
+			}
+			return asset, nil
+		case <-time.After(60 * time.Second):
+			return nil, errors.New("timeout fetching static asset from host")
 		}
-		if res.Status == http.StatusOK && strings.Contains(res.Cache, "immutable") {
-			h.assetCache.Store(requestURI, asset)
-		}
-		return asset, nil
-	case <-time.After(10 * time.Second):
-		return nil, errors.New("timeout fetching static asset from host")
-	}
+	})
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {

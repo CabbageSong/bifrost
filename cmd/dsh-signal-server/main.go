@@ -22,6 +22,7 @@ func envOrDefault(key, fallback string) string {
 func main() {
 	addr := flag.String("addr", envOrDefault("DSH_ADDR", ":8080"), "HTTP/HTTPS and WS/WSS listen address (e.g. :443 or :8080)")
 	staticDir := flag.String("static", envOrDefault("DSH_STATIC_DIR", ""), "Optional local static directory override")
+	cacheDir := flag.String("cache-dir", envOrDefault("DSH_CACHE_DIR", "/tmp/dsh_cache"), "Directory to persist immutable static assets across restarts")
 	tlsCert := flag.String("tls-cert", envOrDefault("DSH_TLS_CERT", ""), "Path to TLS PEM certificate chain (fullchain.pem) for HTTPS + WSS")
 	tlsKey := flag.String("tls-key", envOrDefault("DSH_TLS_KEY", ""), "Path to TLS PEM private key (privkey.pem) for HTTPS + WSS")
 	flag.Parse()
@@ -30,7 +31,7 @@ func main() {
 		log.Fatalf("[dsh-webrtc-server] Both -tls-cert and -tls-key must be provided together")
 	}
 
-	h := hub.NewHub(*staticDir)
+	h := hub.NewHub(*staticDir, *cacheDir)
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           h,

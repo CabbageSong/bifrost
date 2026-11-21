@@ -20,8 +20,8 @@ import (
 
 const (
 	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxFramePayload = 8 * 1024 * 1024 // 8 MiB ceiling for static bundle caching frames
-	WriteWait       = 15 * time.Second
+	maxFramePayload = 64 * 1024 * 1024 // 64 MiB ceiling for large static bundle caching frames
+	WriteWait       = 60 * time.Second
 	PingInterval    = 25 * time.Second
 
 	OpContinuation = 0x0
