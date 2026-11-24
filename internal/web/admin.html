@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Starbase WebRTC Room 管理平台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-hover: #0284c7;
+      --danger: #ef4444;
+      --success: #22c55e;
+      --warning: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: var(--card-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .logo-area { display: flex; align-items: center; gap: 12px; }
+    .logo-badge {
+      background: linear-gradient(135deg, #0284c7, #38bdf8);
+      color: #fff;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.5px;
+    }
+    h1 { font-size: 18px; font-weight: 600; }
+    main { flex: 1; max-width: 1100px; width: 100%; margin: 32px auto; padding: 0 16px; }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+      margin-bottom: 24px;
+    }
+    .card h2 { font-size: 18px; margin-bottom: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      border: none;
+      transition: all 0.2s;
+    }
+    .btn-primary { background: var(--primary); color: #0f172a; font-weight: 600; }
+    .btn-primary:hover { background: var(--primary-hover); color: #fff; }
+    .btn-secondary { background: #334155; color: var(--text); }
+    .btn-secondary:hover { background: #475569; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-danger:hover { background: #dc2626; }
+    .btn-sm { padding: 4px 8px; font-size: 12px; border-radius: 4px; }
+    input, textarea, select {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 14px;
+      margin-top: 6px;
+      margin-bottom: 16px;
+      font-family: inherit;
+    }
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--primary);
+    }
+    label { font-size: 13px; color: var(--text-muted); font-weight: 500; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .stat-box {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .stat-label { font-size: 13px; color: var(--text-muted); }
+    .stat-val { font-size: 28px; font-weight: 700; color: var(--primary); margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    th { color: var(--text-muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge-success { background: rgba(34, 197, 94, 0.15); color: var(--success); }
+    .badge-disabled { background: rgba(239, 68, 68, 0.15); color: var(--danger); }
+    .badge-online { background: rgba(56, 189, 248, 0.15); color: var(--primary); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .key-preview {
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .modal-overlay {
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.7);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 999;
+    }
+    .modal {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 500px;
+      padding: 24px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    }
+    .alert {
+      padding: 12px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 16px;
+      line-height: 1.4;
+    }
+    .alert-info { background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--primary); }
+    .alert-warn { background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); color: var(--warning); }
+    .alert-danger { background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--danger); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo-area">
+      <span class="logo-badge">STARBASE</span>
+      <h1>WebRTC Room 管理平台</h1>
+    </div>
+    <div id="user-controls"></div>
+  </header>
+
+  <main>
+    <!-- View 1: Initial Passkey Setup -->
+    <div id="view-init" class="card hidden">
+      <h2>🛡️ 首次运行：管理员 Passkey 初始化</h2>
+      <div class="alert alert-info">
+        检测到平台尚未初始化管理员根信任。请查看服务端启动终端高亮打印的 <code>INIT_TOKEN</code> 并输入，以调用系统指纹/面容/硬件 Key (WebAuthn) 绑定管理员身份。
+      </div>
+      <div>
+        <label>控制台一次性初始化令牌 (INIT_TOKEN)</label>
+        <input type="text" id="init-token-input" placeholder="init_token_xxxx..." autocomplete="off">
+        <button class="btn btn-primary" id="btn-setup-passkey" style="width:100%;">
+          🔑 调用系统 Passkey 绑定根管理员
+        </button>
+      </div>
+    </div>
+
+    <!-- View 2: Passkey Login -->
+    <div id="view-login" class="card hidden" style="max-width:460px;margin:60px auto;">
+      <h2 style="justify-content:center;">🔐 管理员 Passkey 身份校验</h2>
+      <p style="color:var(--text-muted);font-size:14px;text-align:center;margin-bottom:24px;">
+        单用户无密码 WebAuthn 根鉴权。请使用注册的指纹、Face ID 或硬件安全钥匙登录。
+      </p>
+      <button class="btn btn-primary" id="btn-login-passkey" style="width:100%;padding:12px;font-size:15px;justify-content:center;">
+        👆 使用 Passkey 鉴权登录
+      </button>
+    </div>
+
+    <!-- View 3: Dashboard -->
+    <div id="view-dashboard" class="hidden">
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="stat-label">已注册设备 (Host)</div>
+          <div class="stat-val" id="stat-devices">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">活跃设备</div>
+          <div class="stat-val" id="stat-active" style="color:var(--success);">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">当前在线房间</div>
+          <div class="stat-val" id="stat-rooms">0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+          <h2>📱 设备公钥与房间硬绑定列表</h2>
+          <button class="btn btn-primary" id="btn-open-add-modal">＋ 添加新设备 (Host)</button>
+        </div>
+        <p style="color:var(--text-muted);font-size:13px;margin-bottom:12px;">
+          设备通过 P-256 私钥直连信令服务器并出具 JWT，服务端按公钥唯一标识自动映射归入指定房间。设备无权自选房间。
+        </p>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>设备唯一公钥 (device_pubkey)</th>
+                <th>硬绑定房间 (Room ID)</th>
+                <th>设备备注</th>
+                <th>鉴权状态</th>
+                <th>注册时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="devices-tbody">
+              <tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无注册设备</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>🌐 运行期房间与连接状态</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>房间 ID (Room ID)</th>
+                <th>Host 在线状态</th>
+                <th>信令 Client 连接数</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="rooms-tbody">
+              <tr><td colspan="4" style="text-align:center;color:var(--text-muted);">无活跃房间</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Add Device Modal -->
+  <div id="modal-add-device" class="modal-overlay hidden">
+    <div class="modal">
+      <h2 style="margin-bottom:16px;">添加设备与绑定房间</h2>
+      <div>
+        <label>设备公钥 (device_pubkey)</label>
+        <textarea id="modal-pubkey" rows="3" placeholder="从设备日志中复制 04... 格式公钥或 PEM 字符串" class="mono"></textarea>
+
+        <label>绑定目标房间 (Room ID)</label>
+        <input type="text" id="modal-room-id" placeholder="例如: living-room 或 cam-01">
+
+        <label>设备别名/备注 (可选)</label>
+        <input type="text" id="modal-remark" placeholder="例如: 客厅监控 Host">
+
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+          <button class="btn btn-secondary" id="btn-cancel-modal">取消</button>
+          <button class="btn btn-primary" id="btn-save-device">保存绑定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Utilities for Base64URL conversions
+    function bufferToBase64Url(buffer) {
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+    }
+
+    function base64UrlToBuffer(base64url) {
+      let base64 = base64url.replace(/-/g, '+').replace(/_/g, '/');
+      while (base64.length % 4) base64 += '=';
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    async function checkStatus() {
+      try {
+        const res = await fetch('/api/admin/status');
+        const data = await res.json();
+        renderView(data);
+      } catch (err) {
+        console.error('Failed to query admin status:', err);
+      }
+    }
+
+    function renderView(state) {
+      document.getElementById('view-init').classList.add('hidden');
+      document.getElementById('view-login').classList.add('hidden');
+      document.getElementById('view-dashboard').classList.add('hidden');
+      const userCtrl = document.getElementById('user-controls');
+      userCtrl.innerHTML = '';
+
+      if (!state.initialized) {
+        document.getElementById('view-init').classList.remove('hidden');
+      } else if (!state.authenticated) {
+        document.getElementById('view-login').classList.remove('hidden');
+      } else {
+        document.getElementById('view-dashboard').classList.remove('hidden');
+        userCtrl.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-logout">退出登录</button>`;
+        document.getElementById('btn-logout').onclick = async () => {
+          await fetch('/api/admin/logout', { method: 'POST' });
+          checkStatus();
+        };
+        loadDashboardData();
+      }
+    }
+
+    // Step 1: Initial Passkey Setup
+    document.getElementById('btn-setup-passkey').onclick = async () => {
+      const token = document.getElementById('init-token-input').value.trim();
+      if (!token) return alert('请输入控制台打印的 INIT_TOKEN');
+
+      try {
+        const challengeRes = await fetch('/api/admin/setup-challenge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initToken: token }),
+        });
+        if (!challengeRes.ok) {
+          const err = await challengeRes.json();
+          return alert('请求校验失败: ' + (err.message || 'Token 无效'));
+        }
+        const { challenge, rpId, userId } = await challengeRes.json();
+
+        // WebAuthn registration call
+        const credential = await navigator.credentials.create({
+          publicKey: {
+            challenge: base64UrlToBuffer(challenge),
+            rp: { name: "Starbase WebRTC Room Admin", id: rpId },
+            user: {
+              id: base64UrlToBuffer(userId || 'YWRtaW4='),
+              name: "admin",
+              displayName: "Root Administrator",
+            },
+            pubKeyCredParams: [
+              { type: "public-key", alg: -7 },   // ES256
+              { type: "public-key", alg: -257 }, // RS256
+            ],
+            authenticatorSelection: { userVerification: "preferred" },
+            timeout: 60000,
+            attestation: "none",
+          },
+        });
+
+        const rawPubKey = credential.response.getPublicKey ? credential.response.getPublicKey() : null;
+        let pubKeyBase64 = '';
+        if (rawPubKey) {
+          pubKeyBase64 = bufferToBase64Url(rawPubKey);
+        }
+
+        const setupRes = await fetch('/api/admin/setup-passkey', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            initToken: token,
+            credentialId: credential.id,
+            publicKeyDer: pubKeyBase64,
+            attestationObject: bufferToBase64Url(credential.response.attestationObject),
+            clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+          }),
+        });
+
+        if (!setupRes.ok) {
+          const err = await setupRes.json();
+          return alert('Passkey 绑定失败: ' + (err.message || '未知错误'));
+        }
+
+        alert('🎉 Passkey 绑定成功！INIT_TOKEN 已被物理销毁。');
+        checkStatus();
+      } catch (err) {
+        console.error(err);
+        alert('Passkey 操作被取消或失败: ' + err.message);
+      }
+    };
+
+    // Step 2: Passkey Login
+    document.getElementById('btn-login-passkey').onclick = async () => {
+      try {
+        const challengeRes = await fetch('/api/admin/login-challenge', { method: 'POST' });
+        if (!challengeRes.ok) {
+          return alert('获取登录凭证挑战失败');
+        }
+        const { challenge, rpId, credentialId } = await challengeRes.json();
+
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            challenge: base64UrlToBuffer(challenge),
+            rpId: rpId,
+            allowCredentials: credentialId ? [{ id: base64UrlToBuffer(credentialId), type: 'public-key' }] : [],
+            userVerification: "preferred",
+            timeout: 60000,
+          },
+        });
+
+        const verifyRes = await fetch('/api/admin/login-verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            credentialId: assertion.id,
+            authenticatorData: bufferToBase64Url(assertion.response.authenticatorData),
+            clientDataJSON: bufferToBase64Url(assertion.response.clientDataJSON),
+            signature: bufferToBase64Url(assertion.response.signature),
+          }),
+        });
+
+        if (!verifyRes.ok) {
+          const err = await verifyRes.json();
+          return alert('Passkey 登录验证失败: ' + (err.message || '签名无效'));
+        }
+
+        checkStatus();
+      } catch (err) {
+        console.error(err);
+        alert('登录操作被取消或失败: ' + err.message);
+      }
+    };
+
+    // Dashboard Data
+    async function loadDashboardData() {
+      try {
+        const [devRes, roomRes] = await Promise.all([
+          fetch('/api/admin/devices'),
+          fetch('/api/admin/rooms'),
+        ]);
+        const devices = await devRes.json();
+        const rooms = await roomRes.json();
+
+        document.getElementById('stat-devices').textContent = devices.length;
+        document.getElementById('stat-active').textContent = devices.filter(d => d.status === 'active').length;
+        document.getElementById('stat-rooms').textContent = rooms.filter(r => r.hostOnline).length;
+
+        // Render devices table
+        const tbody = document.getElementById('devices-tbody');
+        if (devices.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无注册设备</td></tr>`;
+        } else {
+          tbody.innerHTML = devices.map(d => `
+            <tr>
+              <td>
+                <span class="mono key-preview" title="点击复制完整公钥" onclick="navigator.clipboard.writeText('${d.device_pubkey}');alert('已复制公钥到剪贴板！');">
+                  ${d.device_pubkey}
+                </span>
+              </td>
+              <td><span class="mono" style="color:var(--primary);">${d.room_id}</span></td>
+              <td>${d.remark || '-'}</td>
+              <td>
+                <span class="badge ${d.status === 'active' ? 'badge-success' : 'badge-disabled'}">
+                  ${d.status === 'active' ? '活跃 (Active)' : '已禁用'}
+                </span>
+              </td>
+              <td>${new Date(d.created_at).toLocaleString()}</td>
+              <td>
+                <button class="btn btn-secondary btn-sm" onclick="toggleStatus('${d.device_pubkey}', '${d.status === 'active' ? 'disabled' : 'active'}')">
+                  ${d.status === 'active' ? '禁用' : '激活'}
+                </button>
+                <button class="btn btn-danger btn-sm" onclick="deleteDevice('${d.device_pubkey}')" style="margin-left:6px;">
+                  删除
+                </button>
+              </td>
+            </tr>
+          `).join('');
+        }
+
+        // Render rooms table
+        const rtbody = document.getElementById('rooms-tbody');
+        if (rooms.length === 0) {
+          rtbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);">当前无活跃房间</td></tr>`;
+        } else {
+          rtbody.innerHTML = rooms.map(r => `
+            <tr>
+              <td><span class="mono" style="color:var(--primary);">${r.roomId}</span></td>
+              <td>
+                <span class="badge ${r.hostOnline ? 'badge-online' : 'badge-disabled'}">
+                  ${r.hostOnline ? '● 在线' : '○ 离线'}
+                </span>
+              </td>
+              <td>${r.clientCount}</td>
+              <td>
+                <a href="/${r.roomId}" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">
+                  进入房间网页 ↗
+                </a>
+              </td>
+            </tr>
+          `).join('');
+        }
+      } catch (err) {
+        console.error('Failed to load dashboard:', err);
+      }
+    }
+
+    window.toggleStatus = async (pubkey, newStatus) => {
+      await fetch('/api/admin/devices/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_pubkey: pubkey, status: newStatus }),
+      });
+      loadDashboardData();
+    };
+
+    window.deleteDevice = async (pubkey) => {
+      if (!confirm('确定要删除该设备绑定吗？该设备将无法接入房间。')) return;
+      await fetch('/api/admin/devices/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_pubkey: pubkey }),
+      });
+      loadDashboardData();
+    };
+
+    // Modal logic
+    const modal = document.getElementById('modal-add-device');
+    document.getElementById('btn-open-add-modal').onclick = () => {
+      document.getElementById('modal-pubkey').value = '';
+      document.getElementById('modal-room-id').value = '';
+      document.getElementById('modal-remark').value = '';
+      modal.classList.remove('hidden');
+    };
+    document.getElementById('btn-cancel-modal').onclick = () => modal.classList.add('hidden');
+
+    document.getElementById('btn-save-device').onclick = async () => {
+      const pubkey = document.getElementById('modal-pubkey').value.trim();
+      const room = document.getElementById('modal-room-id').value.trim();
+      const remark = document.getElementById('modal-remark').value.trim();
+
+      if (!pubkey || !room) return alert('设备公钥和目标房间 ID 均为必填项！');
+
+      const res = await fetch('/api/admin/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_pubkey: pubkey,
+          room_id: room,
+          remark: remark,
+        }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json();
+        return alert('保存失败: ' + (err.message || '未知错误'));
+      }
+
+      modal.classList.add('hidden');
+      loadDashboardData();
+    };
+
+    checkStatus();
+  </script>
+</body>
+</html>

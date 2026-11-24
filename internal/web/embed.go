@@ -7,3 +7,8 @@ import _ "embed"
 //
 //go:embed fallback.html
 var FallbackHTML []byte
+
+// AdminHTML provides the single-user WebAuthn Passkey administration console.
+//
+//go:embed admin.html
+var AdminHTML []byte

@@ -25,6 +25,7 @@ func main() {
 	addr := flag.String("addr", envOrDefault([]string{"STARBASE_ADDR", "DSH_ADDR"}, ":8080"), "HTTP/HTTPS and WS/WSS listen address (e.g. :443 or :8080)")
 	staticDir := flag.String("static", envOrDefault([]string{"STARBASE_STATIC_DIR", "DSH_STATIC_DIR"}, ""), "Optional local static directory override")
 	cacheDir := flag.String("cache-dir", envOrDefault([]string{"STARBASE_CACHE_DIR", "DSH_CACHE_DIR"}, "/tmp/starbase_cache"), "Directory to persist immutable static assets across restarts")
+	dataDir := flag.String("data-dir", envOrDefault([]string{"STARBASE_DATA_DIR", "DSH_DATA_DIR"}, "/tmp/starbase_data"), "Directory to persist admin credentials and device registry")
 	tlsCert := flag.String("tls-cert", envOrDefault([]string{"STARBASE_TLS_CERT", "DSH_TLS_CERT"}, ""), "Path to TLS PEM certificate chain (fullchain.pem) for HTTPS + WSS")
 	tlsKey := flag.String("tls-key", envOrDefault([]string{"STARBASE_TLS_KEY", "DSH_TLS_KEY"}, ""), "Path to TLS PEM private key (privkey.pem) for HTTPS + WSS")
 	flag.Parse()
@@ -33,7 +34,7 @@ func main() {
 		log.Fatalf("[starbase] Both -tls-cert and -tls-key must be provided together")
 	}
 
-	h := hub.NewHub(*staticDir, *cacheDir)
+	h := hub.NewHub(*staticDir, *cacheDir, *dataDir)
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           h,

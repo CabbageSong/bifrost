@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/deepseek-ai/dsh-webrtc-server/internal/auth"
+	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/web"
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
 )
@@ -74,16 +76,30 @@ type Hub struct {
 	rooms       map[string]*Room
 	staticDir   string
 	cacheDir    string
+	dataDir     string
+	store       *store.Store
+	sessions    *auth.SessionManager
 	pendingReqs sync.Map // map[string]chan *StaticAssetResponse
 	seq         atomic.Uint64
 	sf          singleflightGroup
 }
 
-func NewHub(staticDir, cacheDir string) *Hub {
+func NewHub(staticDir, cacheDir, dataDir string) *Hub {
+	if dataDir == "" {
+		dataDir = filepath.Join(cacheDir, "data")
+	}
+	st, err := store.NewStore(dataDir)
+	if err != nil {
+		log.Printf("[HUB ERROR] Failed to initialize store at %s: %v", dataDir, err)
+	}
+
 	h := &Hub{
 		rooms:     make(map[string]*Room),
 		staticDir: staticDir,
 		cacheDir:  cacheDir,
+		dataDir:   dataDir,
+		store:     st,
+		sessions:  auth.NewSessionManager(),
 	}
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0755)
@@ -309,13 +325,65 @@ func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	role := q.Get("role")
 	roomID := q.Get("room")
-	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" {
+	deviceToken := q.Get("token")
+
+	// 1. Device (Host) connection via P-256 ES256 JWT
+	if deviceToken != "" {
+		dev, err := auth.VerifyDeviceJWT(deviceToken, h.store.GetDevice)
+		if err != nil {
+			log.Printf("[DEVICE AUTH FAILED] %v (remote=%s)", err, r.RemoteAddr)
+			http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+
+		conn, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+
+		log.Printf("[DEVICE AUTH OK] Device %s bound to Room %s", dev.PublicKey[:min(len(dev.PublicKey), 24)]+"...", dev.RoomID)
+
+		done := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(ws.PingInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					if err := conn.WriteFrame(ws.OpPing, []byte("ping")); err != nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+		}()
+		defer close(done)
+
+		h.serveHost(dev.RoomID, conn)
+		return
+	}
+
+	// 2. Client or unauthenticated signaling
+	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" || roomID == "admin" {
 		http.Error(w, "Invalid room ID (1-64 alphanumeric, _, -; reserved keywords excluded)", http.StatusBadRequest)
 		return
 	}
 	if role != "host" && role != "client" {
 		http.Error(w, "Invalid role (expected host or client)", http.StatusBadRequest)
 		return
+	}
+
+	// If host connects without device token, reject if system has registered devices or initialized admin
+	if role == "host" {
+		admin := h.store.GetAdminAuth()
+		devices := h.store.ListDevices()
+		if admin.Initialized || len(devices) > 0 {
+			log.Printf("[HOST REJECTED] Unauthenticated host attempted connection to room=%s without device token", roomID)
+			http.Error(w, "Unauthorized: Host must provide a valid device JWT token", http.StatusUnauthorized)
+			return
+		}
 	}
 
 	conn, err := ws.Upgrade(w, r)
@@ -633,7 +701,15 @@ func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Clean(r.URL.Path)
-	if cleanPath == "/_signal" {
+
+	// Admin Console and Admin API endpoints
+	if cleanPath == "/admin" || strings.HasPrefix(cleanPath, "/admin/") || strings.HasPrefix(cleanPath, "/api/admin/") || cleanPath == "/api/admin" {
+		h.handleAdminRoute(w, r)
+		return
+	}
+
+	// Signaling endpoints (support /_signal, /ws, /ws/connect)
+	if cleanPath == "/_signal" || cleanPath == "/ws" || cleanPath == "/ws/connect" {
 		h.handleSignal(w, r)
 		return
 	}
