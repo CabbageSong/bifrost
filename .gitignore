@@ -1,9 +1,19 @@
+# Binaries and build artifacts
+bin/
 dist/
+/starbase
 /dsh-signal-server
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries and coverage
+*.test
+*.out
+
+# Logs and temporary files
 *.log
 .DS_Store
-
-# Include prebuilt AMD64 release and debug binaries
-!bin/
-!bin/**
+Thumbs.db

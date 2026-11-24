@@ -13,13 +13,48 @@
    - 每个 Room 拥有独立的静态资源命名空间与缓存池，多房间、多服务互不干扰。
    - 首次注册时自动发起单飞预热（singleflight pre-warm），减少客户端首屏冷启动等待。
 
+## 目录结构
+
+```text
+├── Dockerfile           # 多阶段构建轻量化容器镜像
+├── Makefile             # 常用构建命令
+├── README.md            # 项目文档说明
+├── cmd/                 # 应用程序入口
+│   ├── dsh-signal-server/
+│   │   └── main.go      # 兼容性入口
+│   └── starbase/
+│       └── main.go      # 核心主服务入口
+├── go.mod               # Go 模块定义
+└── internal/            # 私有内部业务包
+    ├── auth/            # WebAuthn / Passkey 与 JWT 设备鉴权
+    ├── hub/             # 信令 Hub、Room 路由与管理端
+    ├── store/           # 数据持久化存储与凭证注册
+    ├── web/             # 嵌入式管理后台与 fallback 静态页面
+    └── ws/              # 原生 WebSocket 连接与协议封装
+```
+
 ## 编译与运行
 
+### 1. 本地直接运行 / 编译
+
 ```bash
-# 本地运行
+# 本地直接运行
 go run ./cmd/starbase -addr :8080
 
-# 编译为静态单二进制文件
+# 编译静态二进制文件（输出至 bin/，自动忽略不提交）
 make build
 ./bin/starbase -addr :8080
+
+# 运行单元测试
+make test
+```
+
+### 2. Docker 容器构建与运行
+
+```bash
+# 构建镜像
+docker build -t starbase:latest .
+
+# 启动服务
+docker run -d --name starbase -p 10001:10001 starbase:latest
 ```
