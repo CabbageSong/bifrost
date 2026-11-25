@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -78,6 +78,7 @@ type Hub struct {
 	cacheDir    string
 	dataDir     string
 	adminPath   string
+	baseDomain  string
 	store       *store.Store
 	sessions    *auth.SessionManager
 	pendingReqs sync.Map // map[string]chan *StaticAssetResponse
@@ -132,6 +133,99 @@ func (h *Hub) adminRoutePath() string {
 	return h.adminPath
 }
 
+// SetBaseDomain configures an optional base domain (e.g. "phenix.my") for subdomain room extraction.
+func (h *Hub) SetBaseDomain(domain string) {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	h.baseDomain = d
+}
+
+func stripHostPort(host string) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return ""
+	}
+	if strings.Contains(h, ":") {
+		if parsed, _, err := net.SplitHostPort(h); err == nil {
+			h = parsed
+		}
+	}
+	h = strings.Trim(h, "[]")
+	h = strings.TrimSuffix(h, ".")
+	return strings.ToLower(h)
+}
+
+func isGatewaySubdomainPrefix(sub string) bool {
+	switch strings.ToLower(sub) {
+	case "c", "www", "admin", "qwe", "api", "ws", "signal", "sig", "starbase":
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Hub) hasRoomOrDevice(id string) bool {
+	if id == "" {
+		return false
+	}
+	if h.resolveRoomByID(id) != nil {
+		return true
+	}
+	if h.store != nil {
+		for _, dev := range h.store.ListDevices() {
+			if strings.EqualFold(dev.RoomID, id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractRoomFromHost parses a room ID from subdomain hosts (e.g. "room_A.phenix.my:10001" -> "room_a").
+func (h *Hub) extractRoomFromHost(host string) string {
+	hostname := stripHostPort(host)
+	if hostname == "" || hostname == "localhost" || net.ParseIP(hostname) != nil {
+		return ""
+	}
+
+	if h.baseDomain != "" {
+		if hostname == h.baseDomain || hostname == "c."+h.baseDomain {
+			return ""
+		}
+		if strings.HasSuffix(hostname, "."+h.baseDomain) {
+			sub := strings.TrimSuffix(hostname, "."+h.baseDomain)
+			if !strings.Contains(sub, ".") && validRoomRe.MatchString(sub) {
+				if isGatewaySubdomainPrefix(sub) && !h.hasRoomOrDevice(sub) {
+					return ""
+				}
+				return sub
+			}
+		}
+		return ""
+	}
+
+	labels := strings.Split(hostname, ".")
+	if len(labels) == 2 && labels[1] == "localhost" {
+		sub := labels[0]
+		if validRoomRe.MatchString(sub) && (!isGatewaySubdomainPrefix(sub) || h.hasRoomOrDevice(sub)) {
+			return sub
+		}
+		return ""
+	}
+
+	if len(labels) >= 3 {
+		sub := labels[0]
+		if validRoomRe.MatchString(sub) {
+			if isGatewaySubdomainPrefix(sub) && !h.hasRoomOrDevice(sub) {
+				return ""
+			}
+			return sub
+		}
+	}
+	return ""
+}
+
 func ensureBaseHref(html []byte) []byte {
 	if !bytes.Contains(html, []byte(`<base `)) {
 		return bytes.Replace(html, []byte(`<head>`), []byte(`<head><base href="/">`), 1)
@@ -157,6 +251,27 @@ func (h *Hub) getRoom(roomID string) *Room {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.rooms[roomID]
+}
+
+func (h *Hub) resolveRoomByIDLocked(id string) *Room {
+	if id == "" {
+		return nil
+	}
+	if rm, ok := h.rooms[id]; ok {
+		return rm
+	}
+	for k, rm := range h.rooms {
+		if strings.EqualFold(k, id) {
+			return rm
+		}
+	}
+	return nil
+}
+
+func (h *Hub) resolveRoomByID(id string) *Room {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.resolveRoomByIDLocked(id)
 }
 
 func (h *Hub) removeRoomIfEmpty(roomID string) {
@@ -391,6 +506,9 @@ func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Client or unauthenticated signaling
+	if roomID == "" && role == "client" {
+		roomID = h.extractRoomFromHost(r.Host)
+	}
 	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" || roomID == "admin" || roomID == "qwe" || "/"+roomID == h.adminRoutePath() {
 		http.Error(w, "Invalid room ID (1-64 alphanumeric, _, -; reserved keywords excluded)", http.StatusBadRequest)
 		return
@@ -398,6 +516,11 @@ func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
 	if role != "host" && role != "client" {
 		http.Error(w, "Invalid role (expected host or client)", http.StatusBadRequest)
 		return
+	}
+	if role == "client" {
+		if rm := h.resolveRoomByID(roomID); rm != nil {
+			roomID = rm.ID
+		}
 	}
 
 	// If host connects without device token, reject if system has registered devices or initialized admin
@@ -667,56 +790,21 @@ func (h *Hub) serveClient(roomID string, conn *ws.Conn) {
 	}
 }
 
-// resolveRoom determines which room an incoming asset request belongs to.
-// Supports path prefix (/room_A/...), query (?room=room_A), Referer, Cookie, and single-room fallback.
+// resolveRoom determines which room an incoming asset request belongs to via subdomain (e.g. room_A.phenix.my:10001)
+// or explicit ?room= query parameter. URI path-based room routing is intentionally disabled.
 func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	cleanPath := filepath.Clean(r.URL.Path)
 	rawURI := r.URL.RequestURI()
-	parts := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
 
-	// 1. Path prefix: e.g. /room_A/...
-	if len(parts) > 0 && validRoomRe.MatchString(parts[0]) {
-		if rm, ok := h.rooms[parts[0]]; ok {
-			subURI := strings.TrimPrefix(rawURI, "/"+parts[0])
-			if !strings.HasPrefix(subURI, "/") {
-				subURI = "/" + subURI
-			}
-			return rm, subURI
+	// 1. Subdomain routing: e.g. room_A.phenix.my:10001
+	if sub := h.extractRoomFromHost(r.Host); sub != "" {
+		if rm := h.resolveRoomByID(sub); rm != nil {
+			return rm, rawURI
 		}
 	}
 
-	// 2. Query param: ?room=room_A
+	// 2. Explicit query param: ?room=room_A
 	if qRoom := r.URL.Query().Get("room"); qRoom != "" && validRoomRe.MatchString(qRoom) {
-		if rm, ok := h.rooms[qRoom]; ok {
-			return rm, rawURI
-		}
-	}
-
-	// 3. Referer header: e.g. Referer: https://domain/room_A
-	if ref := r.Header.Get("Referer"); ref != "" {
-		if u, err := url.Parse(ref); err == nil {
-			refParts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-			if len(refParts) > 0 && validRoomRe.MatchString(refParts[0]) {
-				if rm, ok := h.rooms[refParts[0]]; ok {
-					return rm, rawURI
-				}
-			}
-		}
-	}
-
-	// 4. Cookie: starbase_room=room_A
-	if cookie, err := r.Cookie("starbase_room"); err == nil && validRoomRe.MatchString(cookie.Value) {
-		if rm, ok := h.rooms[cookie.Value]; ok {
-			return rm, rawURI
-		}
-	}
-
-	// 5. If exactly 1 room exists, fallback to it
-	if len(h.rooms) == 1 {
-		for _, rm := range h.rooms {
+		if rm := h.resolveRoomByID(qRoom); rm != nil {
 			return rm, rawURI
 		}
 	}
@@ -726,11 +814,16 @@ func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Clean(r.URL.Path)
+	roomSub := h.extractRoomFromHost(r.Host)
 
-	// Admin Console and Admin API endpoints (default /qwe and /api/qwe/*)
+	// Admin Console and Admin API endpoints (only served on gateway root host, not on room subdomains)
 	adminPath := h.adminRoutePath()
 	apiAdminPrefix := "/api" + adminPath
 	if cleanPath == adminPath || strings.HasPrefix(cleanPath, adminPath+"/") || cleanPath == apiAdminPrefix || strings.HasPrefix(cleanPath, apiAdminPrefix+"/") {
+		if roomSub != "" {
+			http.NotFound(w, r)
+			return
+		}
 		h.handleAdminRoute(w, r)
 		return
 	}
@@ -754,7 +847,38 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Room entry page on subdomain root: e.g. https://room_A.phenix.my:10001/
 	if cleanPath == "/" {
+		if roomSub != "" {
+			rm := h.resolveRoomByID(roomSub)
+			var htmlBytes []byte
+			var hostOnline bool
+			if rm != nil {
+				rm.mu.RLock()
+				htmlBytes = rm.indexHTML
+				hostOnline = rm.host != nil
+				rm.mu.RUnlock()
+			}
+
+			if !hostOnline || len(htmlBytes) == 0 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(web.FallbackHTML)
+				return
+			}
+
+			htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(htmlBytes)
+			}
+			return
+		}
+
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -762,65 +886,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parts := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
-	firstSeg := ""
-	if len(parts) > 0 {
-		firstSeg = parts[0]
-	}
-
-	rawURI := r.URL.RequestURI()
-	isStaticAsset := strings.HasPrefix(cleanPath, "/plugins") ||
-		strings.HasPrefix(cleanPath, "/assets") ||
-		strings.HasPrefix(cleanPath, "/static") ||
-		strings.Contains(cleanPath, "/plugins/") ||
-		strings.Contains(cleanPath, "/assets/") ||
-		strings.Contains(cleanPath, "/static/") ||
-		strings.Contains(rawURI, "??") ||
-		filepath.Ext(cleanPath) != ""
-
-	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/（排除静态资源路径与保留路径）
-	if !isStaticAsset && validRoomRe.MatchString(firstSeg) && firstSeg != "admin" && firstSeg != "qwe" && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
-		rm := h.getRoom(firstSeg)
-		var htmlBytes []byte
-		var hostOnline bool
-		if rm != nil {
-			rm.mu.RLock()
-			htmlBytes = rm.indexHTML
-			hostOnline = rm.host != nil
-			rm.mu.RUnlock()
-		}
-
-		if !hostOnline || len(htmlBytes) == 0 {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(web.FallbackHTML)
-			return
-		}
-
-		// 设置 Cookie 以便该标签页后续发起的同源静态资源自动归属到当前房间
-		http.SetCookie(w, &http.Cookie{
-			Name:     "starbase_room",
-			Value:    firstSeg,
-			Path:     "/",
-			SameSite: http.SameSiteLaxMode,
-		})
-
-		htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(htmlBytes)
-		}
-		return
-	}
-
-	// 其余请求均作为对应房间的前端静态资源请求 (/assets/*, /plugins/*, 各种静态脚本/图片等)
+	// Remaining requests are static assets scoped to the subdomain's room (/assets/*, /plugins/*, etc.)
 	rm, assetURI := h.resolveRoom(r)
 	if rm == nil {
-		log.Printf("[STATIC ASSET 404] No room associated for uri=%s", r.URL.RequestURI())
+		log.Printf("[STATIC ASSET 404] No room associated for host=%s uri=%s", r.Host, r.URL.RequestURI())
 		http.NotFound(w, r)
 		return
 	}

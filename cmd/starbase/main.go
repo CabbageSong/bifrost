@@ -27,6 +27,7 @@ func main() {
 	cacheDir := flag.String("cache-dir", envOrDefault([]string{"STARBASE_CACHE_DIR", "DSH_CACHE_DIR"}, "/tmp/starbase_cache"), "Directory to persist immutable static assets across restarts")
 	dataDir := flag.String("data-dir", envOrDefault([]string{"STARBASE_DATA_DIR", "DSH_DATA_DIR"}, "/tmp/starbase_data"), "Directory to persist admin credentials and device registry")
 	adminPath := flag.String("admin-path", envOrDefault([]string{"STARBASE_ADMIN_PATH", "DSH_ADMIN_PATH"}, "/qwe"), "Admin web panel URI path (default /qwe)")
+	baseDomain := flag.String("base-domain", envOrDefault([]string{"STARBASE_BASE_DOMAIN", "DSH_BASE_DOMAIN"}, ""), "Optional base domain for subdomain room routing (e.g. phenix.my)")
 	tlsCert := flag.String("tls-cert", envOrDefault([]string{"STARBASE_TLS_CERT", "DSH_TLS_CERT"}, ""), "Path to TLS PEM certificate chain (fullchain.pem) for HTTPS + WSS")
 	tlsKey := flag.String("tls-key", envOrDefault([]string{"STARBASE_TLS_KEY", "DSH_TLS_KEY"}, ""), "Path to TLS PEM private key (privkey.pem) for HTTPS + WSS")
 	flag.Parse()
@@ -37,6 +38,7 @@ func main() {
 
 	h := hub.NewHub(*staticDir, *cacheDir, *dataDir)
 	h.SetAdminPath(*adminPath)
+	h.SetBaseDomain(*baseDomain)
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           h,

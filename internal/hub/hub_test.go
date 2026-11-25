@@ -18,6 +18,7 @@ import (
 
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/auth"
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
+	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
 )
 
 func TestHubAdminAndDeviceAuth(t *testing.T) {
@@ -181,5 +182,68 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 	}
 	if dev.RoomID != "test-room-101" {
 		t.Fatalf("unexpected bound room: %s", dev.RoomID)
+	}
+}
+
+func TestSubdomainRoomRouting(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "starbase_subdomain_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	h := NewHub("", tmpDir, tmpDir)
+	rm := h.getOrCreateRoom("room_A")
+	rm.host = &ws.Conn{}
+	rm.indexHTML = []byte("<html><head></head><body>room_A_shell</body></html>")
+	rm.assetCache.Store("/assets/app.js", &CachedAsset{
+		Status:      http.StatusOK,
+		ContentType: "text/javascript",
+		Body:        []byte("console.log('room_A')"),
+	})
+
+	// 1. Subdomain root entry (mixed case and lowercased DNS hostname)
+	for _, host := range []string{"room_A.phenix.my:10001", "room_a.phenix.my:10001", "room_a.localhost:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "room_A_shell") {
+			t.Fatalf("Host %s expected room_A shell, got %d %s", host, w.Code, w.Body.String())
+		}
+
+		assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+		assetReq.Host = host
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, assetReq)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "console.log('room_A')") {
+			t.Fatalf("Host %s expected room_A asset, got %d %s", host, w.Code, w.Body.String())
+		}
+	}
+
+	// 2. Old URI-based room entry must NOT enter the room
+	uriReq := httptest.NewRequest(http.MethodGet, "/room_A", nil)
+	uriReq.Host = "c.phenix.my:10001"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, uriReq)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected URI /room_A on gateway host to return 404, got %d", w.Code)
+	}
+
+	// 3. Admin panel accessible on gateway host /qwe, blocked on room subdomain
+	qweGateway := httptest.NewRequest(http.MethodGet, "/qwe", nil)
+	qweGateway.Host = "c.phenix.my:10001"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, qweGateway)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected /qwe on gateway host to return 200, got %d", w.Code)
+	}
+
+	qweSub := httptest.NewRequest(http.MethodGet, "/qwe", nil)
+	qweSub.Host = "room_A.phenix.my:10001"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, qweSub)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected /qwe on room subdomain to return 404, got %d", w.Code)
 	}
 }
