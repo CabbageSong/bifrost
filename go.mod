@@ -1,3 +1,3 @@
-module github.com/deepseek-ai/dsh-webrtc-server
+module github.com/CabbageSong/bifrost
 
 go 1.22

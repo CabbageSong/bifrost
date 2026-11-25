@@ -10,13 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/auth"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/web"
+	"github.com/CabbageSong/bifrost/internal/auth"
+	"github.com/CabbageSong/bifrost/internal/store"
+	"github.com/CabbageSong/bifrost/internal/web"
 )
 
 const (
-	sessionCookieName = "starbase_admin_session"
+	sessionCookieName = "bifrost_admin_session"
 	bindTokenTTL      = 10 * time.Minute
 )
 

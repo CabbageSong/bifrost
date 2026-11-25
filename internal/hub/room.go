@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
+	"github.com/CabbageSong/bifrost/internal/ws"
 )
 
 // SignalEnvelope represents a signaling or static-asset proxy message between Client, Server, and Host.

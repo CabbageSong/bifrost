@@ -1,8 +1,7 @@
 # Binaries and build artifacts
 bin/
 dist/
-/starbase
-/dsh-signal-server
+/bifrost
 *.exe
 *.exe~
 *.dll

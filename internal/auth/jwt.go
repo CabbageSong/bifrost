@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
+	"github.com/CabbageSong/bifrost/internal/store"
 )
 
 var (

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Starbase WebRTC Room 管理平台</title>
+  <title>Bifrost WebRTC Room 管理平台</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -181,7 +181,7 @@
 <body>
   <header>
     <div class="logo-area">
-      <span class="logo-badge">STARBASE</span>
+      <span class="logo-badge">BIFROST</span>
       <h1>WebRTC Room 管理平台</h1>
     </div>
     <div id="user-controls"></div>
@@ -498,7 +498,7 @@
 
       const publicKey = {
         challenge: base64UrlToBuffer(challenge),
-        rp: { name: "Starbase WebRTC Room Admin", id: rpId },
+        rp: { name: "Bifrost WebRTC Room Admin", id: rpId },
         user: {
           id: base64UrlToBuffer(userId || 'YWRtaW4='),
           name: "admin",
@@ -678,13 +678,13 @@
 
     document.getElementById('btn-login-passkey').onclick = performPasskeyLogin;
 
-    // Build subdomain URL for a room (e.g., room_A.phenix.my:10001)
+    // Build subdomain URL for a room (e.g., room_A.phenix.my)
     function buildRoomUrl(roomId) {
       const portPart = window.location.port ? `:${window.location.port}` : '';
       const host = window.location.hostname;
       const parts = host.split('.');
       let roomHost = `${roomId}.${host}`;
-      if (parts.length >= 3 && ['c', 'www', 'admin', 'qwe', 'api', 'ws', 'signal', 'sig', 'starbase'].includes(parts[0].toLowerCase())) {
+      if (parts.length >= 3 && ['c', 'www', 'admin', 'qwe', 'api', 'ws', 'signal', 'sig', 'bifrost'].includes(parts[0].toLowerCase())) {
         roomHost = `${roomId}.${parts.slice(1).join('.')}`;
       }
       return `${window.location.protocol}//${roomHost}${portPart}/`;

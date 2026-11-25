@@ -9,7 +9,7 @@ import (
 )
 
 func TestStoreLifecycle(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "starbase_store_test_*")
+	tmpDir, err := os.MkdirTemp("", "bifrost_store_test_*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestStoreLifecycle(t *testing.T) {
 }
 
 func TestLegacyAdminMigration(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "starbase_legacy_test_*")
+	tmpDir, err := os.MkdirTemp("", "bifrost_legacy_test_*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestLegacyAdminMigration(t *testing.T) {
 		"devices": map[string]interface{}{},
 	}
 	raw, _ := json.Marshal(legacy)
-	if err := os.WriteFile(filepath.Join(tmpDir, "starbase_db.json"), raw, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "bifrost_db.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 

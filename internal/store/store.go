@@ -105,13 +105,13 @@ func NormalizePubKey(key string) string {
 // NewStore initializes or loads database from dataDir.
 func NewStore(dataDir string) (*Store, error) {
 	if dataDir == "" {
-		dataDir = "/tmp/starbase_data"
+		dataDir = "/tmp/bifrost_data"
 	}
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create data dir: %w", err)
 	}
 
-	filePath := filepath.Join(dataDir, "starbase_db.json")
+	filePath := filepath.Join(dataDir, "bifrost_db.json")
 	s := &Store{
 		filePath: filePath,
 		data: dataModel{
@@ -168,7 +168,7 @@ func NewStore(dataDir string) (*Store, error) {
 func printInitBanner(token string) {
 	log.Printf("\n" +
 		"================================================================================\n" +
-		" [STARBASE-INIT] Initial Admin Token Generated!\n" +
+		" [BIFROST-INIT] Initial Admin Token Generated!\n" +
 		" Open Web Admin Panel at /qwe and enter this token to configure Passkey:\n" +
 		"\n" +
 		"   INIT_TOKEN: %s\n" +

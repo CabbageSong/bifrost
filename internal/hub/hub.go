@@ -18,10 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/auth"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/web"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
+	"github.com/CabbageSong/bifrost/internal/auth"
+	"github.com/CabbageSong/bifrost/internal/store"
+	"github.com/CabbageSong/bifrost/internal/web"
+	"github.com/CabbageSong/bifrost/internal/ws"
 )
 
 var (
@@ -158,7 +158,7 @@ func stripHostPort(host string) string {
 
 func isGatewaySubdomainPrefix(sub string) bool {
 	switch strings.ToLower(sub) {
-	case "c", "www", "admin", "qwe", "api", "ws", "signal", "sig", "starbase":
+	case "c", "www", "admin", "qwe", "api", "ws", "signal", "sig", "bifrost":
 		return true
 	default:
 		return false
@@ -233,7 +233,7 @@ func ensureBaseHref(html []byte) []byte {
 	return html
 }
 
-func injectStarbaseRoom(html []byte, roomID string) []byte {
+func injectRoomContext(html []byte, roomID string) []byte {
 	roomJSON, _ := json.Marshal(roomID)
 	tag := []byte(fmt.Sprintf(`<script>window.__STARBASE_ROOM__=%s;</script>`, roomJSON))
 	if bytes.Contains(html, []byte(`<head>`)) {
@@ -847,7 +847,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		roomCount := len(h.rooms)
 		h.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"server":"starbase","activeRooms":%d}`, roomCount)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"server":"bifrost","activeRooms":%d}`, roomCount)
 		return
 	}
 
@@ -878,7 +878,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
-			htmlBytes = injectStarbaseRoom(htmlBytes, rm.ID)
+			htmlBytes = injectRoomContext(htmlBytes, rm.ID)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")

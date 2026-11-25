@@ -9,14 +9,14 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
 # Build statically compiled binary with x86_64 (v2 optimization)
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -ldflags="-s -w" -o /out/starbase ./cmd/starbase
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -ldflags="-s -w" -o /out/bifrost ./cmd/bifrost
 
 # Final stage: minimal scratch runtime
 FROM scratch
 
 # Copy statically linked binary
-COPY --from=builder /out/starbase /starbase
+COPY --from=builder /out/bifrost /bifrost
 
-EXPOSE 10001
-ENTRYPOINT ["/starbase"]
+EXPOSE 10000
+ENTRYPOINT ["/bifrost"]
 CMD ["--help"]

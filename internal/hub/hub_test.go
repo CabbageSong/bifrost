@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/auth"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/store"
-	"github.com/deepseek-ai/dsh-webrtc-server/internal/ws"
+	"github.com/CabbageSong/bifrost/internal/auth"
+	"github.com/CabbageSong/bifrost/internal/store"
+	"github.com/CabbageSong/bifrost/internal/ws"
 )
 
 func TestHubAdminAndDeviceAuth(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "starbase_hub_test_*")
+	tmpDir, err := os.MkdirTemp("", "bifrost_hub_test_*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 }
 
 func TestSubdomainRoomRouting(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "starbase_subdomain_test_*")
+	tmpDir, err := os.MkdirTemp("", "bifrost_subdomain_test_*")
 	if err != nil {
 		t.Fatal(err)
 	}
