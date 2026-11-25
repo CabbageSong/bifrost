@@ -272,24 +272,18 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Login challenge (supports any bound passkey credential)
+	// 3. Login challenge (discoverable passkey only)
 	if subPath == "/login-challenge" && r.Method == http.MethodPost {
 		admin := h.store.GetAdminAuth()
 		if !admin.Initialized || len(admin.Credentials) == 0 {
 			writeError(w, http.StatusBadRequest, "Platform not yet initialized")
 			return
 		}
-		credIDs := make([]string, 0, len(admin.Credentials))
-		for _, c := range admin.Credentials {
-			credIDs = append(credIDs, c.ID)
-		}
 		challenge := h.sessions.CreateChallenge("")
 		rpId := auth.ExtractRPID(r)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"challenge":     challenge,
-			"rpId":          rpId,
-			"credentialIds": credIDs,
-			"credentialId":  credIDs[0],
+			"challenge": challenge,
+			"rpId":      rpId,
 		})
 		return
 	}

@@ -129,19 +129,23 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 		t.Fatalf("bind-passkey failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// Verify login-challenge returns both credentialIds
+	// Verify login-challenge returns discoverable challenge & rpId without leaking credentialIds
 	loginChReq := httptest.NewRequest(http.MethodPost, "/api/qwe/login-challenge", nil)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, loginChReq)
 	if w.Code != http.StatusOK {
 		t.Fatalf("login-challenge failed: %d %s", w.Code, w.Body.String())
 	}
-	var loginChResp struct {
-		CredentialIDs []string `json:"credentialIds"`
-	}
+	var loginChResp map[string]interface{}
 	_ = json.Unmarshal(w.Body.Bytes(), &loginChResp)
-	if len(loginChResp.CredentialIDs) != 2 {
-		t.Fatalf("expected 2 credentialIds, got %v", loginChResp.CredentialIDs)
+	if ch, _ := loginChResp["challenge"].(string); ch == "" {
+		t.Fatalf("expected non-empty challenge in login-challenge, got %v", loginChResp)
+	}
+	if _, exists := loginChResp["credentialIds"]; exists {
+		t.Fatalf("did not expect credentialIds in discoverable-only login-challenge, got %v", loginChResp)
+	}
+	if _, exists := loginChResp["credentialId"]; exists {
+		t.Fatalf("did not expect credentialId in discoverable-only login-challenge, got %v", loginChResp)
 	}
 
 	// 4. Register a device directly via store

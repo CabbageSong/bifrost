@@ -198,7 +198,12 @@
         <label>控制台一次性初始化令牌 (INIT_TOKEN)</label>
         <input type="text" id="init-token-input" placeholder="init_token_xxxx..." autocomplete="off">
         <label>密码器名称/备注 (可选)</label>
-        <input type="text" id="init-passkey-name" placeholder="例如: 手机 Bitwarden / iPhone Face ID / YubiKey">
+        <input type="text" id="init-passkey-name" placeholder="例如: 手机 Bitwarden / iPhone Face ID / Windows Hello">
+        <label>认证器位置偏好 (均为可发现密钥 Passkey)</label>
+        <select id="init-passkey-attachment">
+          <option value="">自动（默认，可唤醒手机密码器选择器）</option>
+          <option value="platform">仅本机设备（如 Windows Hello / Touch ID）</option>
+        </select>
         <button class="btn btn-primary" id="btn-setup-passkey" style="width:100%;justify-content:center;">
           🔑 选择密码器并绑定根管理员
         </button>
@@ -209,15 +214,12 @@
     <div id="view-login" class="card hidden" style="max-width:460px;margin:60px auto;">
       <h2 style="justify-content:center;">🔐 管理员 Passkey 身份校验</h2>
       <p style="color:var(--text-muted);font-size:14px;text-align:center;margin-bottom:24px;">
-        单用户无密码 WebAuthn 根鉴权（支持多密码器共存）。请使用已绑定的密码器或硬件安全钥匙登录。
+        单用户无密码 WebAuthn 根鉴权（仅可发现密钥，支持多密码器共存）。请使用已绑定的密码器或本机安全设备登录。
       </p>
       <button class="btn btn-primary" id="btn-login-passkey" style="width:100%;padding:12px;font-size:15px;justify-content:center;">
-        👆 使用 Passkey 选择器登录
+        👆 使用 Passkey 登录
       </button>
       <div style="text-align:center;margin-top:12px;display:flex;flex-direction:column;gap:8px;align-items:center;">
-        <button class="btn btn-secondary btn-sm" id="btn-login-targeted">
-          📱 使用指定/旧版非发现式凭证登录
-        </button>
         <button class="btn btn-secondary btn-sm" id="btn-show-bind-view">
           🔑 我有临时绑定令牌，添加新密码器
         </button>
@@ -234,7 +236,12 @@
         <label>临时绑定令牌 (Bind Token)</label>
         <input type="text" id="bind-token-input" placeholder="bind_token_xxxx..." autocomplete="off">
         <label>新密码器名称/备注 (可选)</label>
-        <input type="text" id="bind-passkey-name" placeholder="例如: 备用手机 / Bitwarden / YubiKey">
+        <input type="text" id="bind-passkey-name" placeholder="例如: 备用手机 / Bitwarden / Windows Hello">
+        <label>认证器位置偏好 (均为可发现密钥 Passkey)</label>
+        <select id="bind-passkey-attachment">
+          <option value="">自动（默认，可唤醒手机密码器选择器）</option>
+          <option value="platform">仅本机设备（如 Windows Hello / Touch ID）</option>
+        </select>
         <div style="display:flex;gap:10px;">
           <button class="btn btn-secondary" id="btn-back-login" style="flex:1;justify-content:center;">返回登录</button>
           <button class="btn btn-primary" id="btn-bind-passkey" style="flex:2;justify-content:center;">
@@ -468,7 +475,27 @@
       }
     }
 
-    async function createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds = []) {
+    function formatWebAuthnError(err) {
+      const code = err && err.name ? `[${err.name}] ` : '';
+      let hint = '';
+      if (err && err.name === 'InvalidStateError') {
+        hint = '（该认证器中可能已存在当前站点已绑定的可发现密钥）';
+      } else if (err && err.name === 'NotSupportedError') {
+        hint = '（当前设备或浏览器不支持可发现密钥，例如 Windows Hello 未启用 PIN）';
+      }
+      return `${code}${err && err.message ? err.message : String(err)}${hint}`;
+    }
+
+    async function createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds = [], attachment = '') {
+      const authenticatorSelection = {
+        residentKey: "required",
+        requireResidentKey: true,
+        userVerification: "preferred",
+      };
+      if (attachment === 'platform' || attachment === 'cross-platform') {
+        authenticatorSelection.authenticatorAttachment = attachment;
+      }
+
       const publicKey = {
         challenge: base64UrlToBuffer(challenge),
         rp: { name: "Starbase WebRTC Room Admin", id: rpId },
@@ -481,11 +508,7 @@
           { type: "public-key", alg: -7 },   // ES256
           { type: "public-key", alg: -257 }, // RS256
         ],
-        authenticatorSelection: {
-          residentKey: "required",
-          requireResidentKey: true,
-          userVerification: "preferred",
-        },
+        authenticatorSelection,
         timeout: 60000,
         attestation: "none",
       };
@@ -516,6 +539,7 @@
     document.getElementById('btn-setup-passkey').onclick = async () => {
       const token = document.getElementById('init-token-input').value.trim();
       const name = document.getElementById('init-passkey-name').value.trim();
+      const attachment = document.getElementById('init-passkey-attachment').value;
       if (!token) return alert('请输入控制台打印的 INIT_TOKEN');
 
       try {
@@ -529,7 +553,7 @@
           return alert('请求校验失败: ' + (err.message || 'Token 无效'));
         }
         const { challenge, rpId, userId } = await challengeRes.json();
-        const credPayload = await createPasskeyCredential(challenge, rpId, userId);
+        const credPayload = await createPasskeyCredential(challenge, rpId, userId, [], attachment);
 
         const setupRes = await fetch(`${API_BASE}/setup-passkey`, {
           method: 'POST',
@@ -550,7 +574,7 @@
         checkStatus();
       } catch (err) {
         console.error(err);
-        alert('Passkey 操作被取消或失败: ' + err.message);
+        alert('Passkey 操作被取消或失败: ' + formatWebAuthnError(err));
       }
     };
 
@@ -568,6 +592,7 @@
     document.getElementById('btn-bind-passkey').onclick = async () => {
       const bindToken = document.getElementById('bind-token-input').value.trim();
       const name = document.getElementById('bind-passkey-name').value.trim();
+      const attachment = document.getElementById('bind-passkey-attachment').value;
       if (!bindToken) return alert('请输入临时绑定令牌 (bind_token_...)');
 
       try {
@@ -581,7 +606,7 @@
           return alert('临时令牌校验失败: ' + (err.message || '令牌无效或已过期'));
         }
         const { challenge, rpId, userId, excludeCredentialIds } = await challengeRes.json();
-        const credPayload = await createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds);
+        const credPayload = await createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds, attachment);
 
         const bindRes = await fetch(`${API_BASE}/bind-passkey`, {
           method: 'POST',
@@ -606,23 +631,18 @@
         checkStatus();
       } catch (err) {
         console.error(err);
-        alert('Passkey 操作被取消或失败: ' + err.message);
+        alert('Passkey 操作被取消或失败: ' + formatWebAuthnError(err));
       }
     };
 
-    // Step 2: Passkey Login
-    // useTargetedList=false (default): empty allowCredentials triggers OS/browser Passkey picker across password managers.
-    // useTargetedList=true: passes allowCredentials for legacy non-discoverable credentials.
-    async function performPasskeyLogin(useTargetedList) {
+    // Step 2: Discoverable Passkey Login (empty allowCredentials triggers OS/browser Passkey picker)
+    async function performPasskeyLogin() {
       try {
         const challengeRes = await fetch(`${API_BASE}/login-challenge`, { method: 'POST' });
         if (!challengeRes.ok) {
           return alert('获取登录凭证挑战失败');
         }
-        const { challenge, rpId, credentialIds, credentialId } = await challengeRes.json();
-        const ids = Array.isArray(credentialIds) && credentialIds.length > 0
-          ? credentialIds
-          : (credentialId ? [credentialId] : []);
+        const { challenge, rpId } = await challengeRes.json();
 
         const publicKey = {
           challenge: base64UrlToBuffer(challenge),
@@ -630,9 +650,6 @@
           userVerification: "preferred",
           timeout: 60000,
         };
-        if (useTargetedList && ids.length > 0) {
-          publicKey.allowCredentials = ids.map((id) => ({ id: base64UrlToBuffer(id), type: 'public-key' }));
-        }
 
         const assertion = await navigator.credentials.get({ publicKey });
 
@@ -655,12 +672,11 @@
         checkStatus();
       } catch (err) {
         console.error(err);
-        alert('登录操作被取消或失败: ' + err.message);
+        alert('登录操作被取消或失败: ' + formatWebAuthnError(err));
       }
     }
 
-    document.getElementById('btn-login-passkey').onclick = () => performPasskeyLogin(false);
-    document.getElementById('btn-login-targeted').onclick = () => performPasskeyLogin(true);
+    document.getElementById('btn-login-passkey').onclick = performPasskeyLogin;
 
     // Build subdomain URL for a room (e.g., room_A.phenix.my:10001)
     function buildRoomUrl(roomId) {
