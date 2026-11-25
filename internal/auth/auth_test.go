@@ -138,3 +138,31 @@ func TestVerifyDeviceJWT(t *testing.T) {
 		t.Fatalf("expected ErrDeviceDisabled, got: %v", err)
 	}
 }
+
+func TestExtractPasskeyMetadata(t *testing.T) {
+	// Build synthetic authData with Bitwarden AAGUID (d548826e-79b4-db40-a3d8-11116f7e8349)
+	authData := make([]byte, 55)
+	authData[32] = 0x01 | 0x04 | 0x08 | 0x10 | 0x40 // UP + UV + BE + BS + AT
+	aaguidBytes := []byte{0xd5, 0x48, 0x82, 0x6e, 0x79, 0xb4, 0xdb, 0x40, 0xa3, 0xd8, 0x11, 0x11, 0x6f, 0x7e, 0x83, 0x49}
+	copy(authData[37:53], aaguidBytes)
+
+	meta := ExtractPasskeyMetadata(base64.RawURLEncoding.EncodeToString(authData), "", "platform", []string{"internal"})
+	if meta.AAGUID != "d548826e-79b4-db40-a3d8-11116f7e8349" {
+		t.Fatalf("unexpected AAGUID: %s", meta.AAGUID)
+	}
+	if meta.Provider != "Bitwarden" {
+		t.Fatalf("unexpected provider: %s", meta.Provider)
+	}
+	if !meta.BackedUp {
+		t.Fatal("expected BackedUp=true")
+	}
+
+	// Test fallback CBOR attestationObject extraction (Google Password Manager AAGUID)
+	gpmBytes := []byte{0xea, 0x9b, 0x8d, 0x66, 0x4d, 0x01, 0x1d, 0x21, 0x3c, 0xe4, 0xb6, 0xb4, 0x8c, 0xb5, 0x75, 0xd4}
+	copy(authData[37:53], gpmBytes)
+	cborAtt := append([]byte{0xa1, 0x68, 'a', 'u', 't', 'h', 'D', 'a', 't', 'a', 0x58, byte(len(authData))}, authData...)
+	meta2 := ExtractPasskeyMetadata("", base64.RawURLEncoding.EncodeToString(cborAtt), "platform", nil)
+	if meta2.Provider != "Google 密码管理器" {
+		t.Fatalf("unexpected provider from attestationObject: %s", meta2.Provider)
+	}
+}

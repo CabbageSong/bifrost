@@ -212,9 +212,12 @@
         单用户无密码 WebAuthn 根鉴权（支持多密码器共存）。请使用已绑定的密码器或硬件安全钥匙登录。
       </p>
       <button class="btn btn-primary" id="btn-login-passkey" style="width:100%;padding:12px;font-size:15px;justify-content:center;">
-        👆 使用 Passkey 鉴权登录
+        👆 使用 Passkey 选择器登录
       </button>
-      <div style="text-align:center;margin-top:16px;">
+      <div style="text-align:center;margin-top:12px;display:flex;flex-direction:column;gap:8px;align-items:center;">
+        <button class="btn btn-secondary btn-sm" id="btn-login-targeted">
+          📱 使用指定/旧版非发现式凭证登录
+        </button>
         <button class="btn btn-secondary btn-sm" id="btn-show-bind-view">
           🔑 我有临时绑定令牌，添加新密码器
         </button>
@@ -290,6 +293,7 @@
             <thead>
               <tr>
                 <th>密码器名称</th>
+                <th>存储位置 / 提供方</th>
                 <th>Credential ID</th>
                 <th>签名计数</th>
                 <th>绑定时间</th>
@@ -298,7 +302,7 @@
               </tr>
             </thead>
             <tbody id="passkeys-tbody">
-              <tr><td colspan="6" style="text-align:center;color:var(--text-muted);">加载中...</td></tr>
+              <tr><td colspan="7" style="text-align:center;color:var(--text-muted);">加载中...</td></tr>
             </tbody>
           </table>
         </div>
@@ -495,11 +499,16 @@
 
       const credential = await navigator.credentials.create({ publicKey });
       const rawPubKey = credential.response.getPublicKey ? credential.response.getPublicKey() : null;
+      const rawAuthData = credential.response.getAuthenticatorData ? credential.response.getAuthenticatorData() : null;
+      const transports = credential.response.getTransports ? credential.response.getTransports() : [];
       return {
         credentialId: credential.id,
         publicKeyDer: rawPubKey ? bufferToBase64Url(rawPubKey) : '',
+        authenticatorData: rawAuthData ? bufferToBase64Url(rawAuthData) : '',
         attestationObject: bufferToBase64Url(credential.response.attestationObject),
         clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+        attachment: credential.authenticatorAttachment || '',
+        transports,
       };
     }
 
@@ -601,8 +610,10 @@
       }
     };
 
-    // Step 2: Passkey Login (supports all bound passkeys)
-    document.getElementById('btn-login-passkey').onclick = async () => {
+    // Step 2: Passkey Login
+    // useTargetedList=false (default): empty allowCredentials triggers OS/browser Passkey picker across password managers.
+    // useTargetedList=true: passes allowCredentials for legacy non-discoverable credentials.
+    async function performPasskeyLogin(useTargetedList) {
       try {
         const challengeRes = await fetch(`${API_BASE}/login-challenge`, { method: 'POST' });
         if (!challengeRes.ok) {
@@ -613,15 +624,17 @@
           ? credentialIds
           : (credentialId ? [credentialId] : []);
 
-        const assertion = await navigator.credentials.get({
-          publicKey: {
-            challenge: base64UrlToBuffer(challenge),
-            rpId: rpId,
-            allowCredentials: ids.map((id) => ({ id: base64UrlToBuffer(id), type: 'public-key' })),
-            userVerification: "preferred",
-            timeout: 60000,
-          },
-        });
+        const publicKey = {
+          challenge: base64UrlToBuffer(challenge),
+          rpId: rpId,
+          userVerification: "preferred",
+          timeout: 60000,
+        };
+        if (useTargetedList && ids.length > 0) {
+          publicKey.allowCredentials = ids.map((id) => ({ id: base64UrlToBuffer(id), type: 'public-key' }));
+        }
+
+        const assertion = await navigator.credentials.get({ publicKey });
 
         const verifyRes = await fetch(`${API_BASE}/login-verify`, {
           method: 'POST',
@@ -644,7 +657,10 @@
         console.error(err);
         alert('登录操作被取消或失败: ' + err.message);
       }
-    };
+    }
+
+    document.getElementById('btn-login-passkey').onclick = () => performPasskeyLogin(false);
+    document.getElementById('btn-login-targeted').onclick = () => performPasskeyLogin(true);
 
     // Build subdomain URL for a room (e.g., room_A.phenix.my:10001)
     function buildRoomUrl(roomId) {
@@ -746,11 +762,17 @@
 
         const ptbody = document.getElementById('passkeys-tbody');
         if (passkeys.length === 0) {
-          ptbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无密码器</td></tr>`;
+          ptbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">暂无密码器</td></tr>`;
         } else {
           ptbody.innerHTML = passkeys.map(p => `
             <tr>
               <td><strong>${escapeHtml(p.name || 'Passkey')}</strong></td>
+              <td>
+                <span title="AAGUID: ${escapeHtml(p.aaguid || '未记录')}${p.attachment ? ' | ' + escapeHtml(p.attachment) : ''}">
+                  ${escapeHtml(p.provider || '未记录 (历史凭证)')}
+                </span>
+                ${p.backed_up ? '<span class="badge badge-online" style="margin-left:6px;">云同步</span>' : ''}
+              </td>
               <td><span class="mono key-preview" title="${escapeHtml(p.credential_id)}">${escapeHtml(p.credential_id)}</span></td>
               <td>${p.sign_count || 0}</td>
               <td>${new Date(p.created_at).toLocaleString()}</td>

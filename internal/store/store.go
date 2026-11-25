@@ -41,8 +41,22 @@ type PasskeyCredential struct {
 	PublicKeyPEM string    `json:"public_key_pem"`
 	SignCount    uint32    `json:"sign_count,omitempty"`
 	Name         string    `json:"name,omitempty"`
+	AAGUID       string    `json:"aaguid,omitempty"`
+	Provider     string    `json:"provider,omitempty"`
+	Attachment   string    `json:"attachment,omitempty"`
+	BackedUp     bool      `json:"backed_up,omitempty"`
+	Transports   []string  `json:"transports,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	LastUsedAt   time.Time `json:"last_used_at,omitempty"`
+}
+
+// PasskeyMetadata carries optional authenticator provenance extracted at registration time.
+type PasskeyMetadata struct {
+	AAGUID     string
+	Provider   string
+	Attachment string
+	BackedUp   bool
+	Transports []string
 }
 
 // AdminAuth stores single-user WebAuthn root of trust configuration (supporting multiple coexisting passkeys).
@@ -200,7 +214,7 @@ func (s *Store) VerifyInitToken(token string) bool {
 }
 
 // SetupAdminPasskey records the first admin passkey credential and permanently destroys INIT_TOKEN.
-func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM, name string) error {
+func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM, name string, meta ...PasskeyMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -219,6 +233,11 @@ func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM, name string) err
 		label = "Primary Passkey"
 	}
 
+	var m PasskeyMetadata
+	if len(meta) > 0 {
+		m = meta[0]
+	}
+
 	now := time.Now()
 	s.data.Admin.Initialized = true
 	s.data.Admin.InitToken = "" // Zero & destroy token
@@ -228,6 +247,11 @@ func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM, name string) err
 			PublicKeyPEM: pubKeyPEM,
 			SignCount:    0,
 			Name:         label,
+			AAGUID:       m.AAGUID,
+			Provider:     m.Provider,
+			Attachment:   m.Attachment,
+			BackedUp:     m.BackedUp,
+			Transports:   m.Transports,
 			CreatedAt:    now,
 		},
 	}
@@ -282,7 +306,7 @@ func (s *Store) RevokeBindToken() error {
 }
 
 // AddAdminPasskey adds a new passkey credential to the single root admin using a temporary bind token.
-func (s *Store) AddAdminPasskey(bindToken, credID, pubKeyPEM, name string) error {
+func (s *Store) AddAdminPasskey(bindToken, credID, pubKeyPEM, name string, meta ...PasskeyMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -306,12 +330,22 @@ func (s *Store) AddAdminPasskey(bindToken, credID, pubKeyPEM, name string) error
 		label = fmt.Sprintf("Passkey #%d", len(s.data.Admin.Credentials)+1)
 	}
 
+	var m PasskeyMetadata
+	if len(meta) > 0 {
+		m = meta[0]
+	}
+
 	now := time.Now()
 	s.data.Admin.Credentials = append(s.data.Admin.Credentials, PasskeyCredential{
 		ID:           credID,
 		PublicKeyPEM: pubKeyPEM,
 		SignCount:    0,
 		Name:         label,
+		AAGUID:       m.AAGUID,
+		Provider:     m.Provider,
+		Attachment:   m.Attachment,
+		BackedUp:     m.BackedUp,
+		Transports:   m.Transports,
 		CreatedAt:    now,
 	})
 	s.data.Admin.BindToken = ""

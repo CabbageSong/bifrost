@@ -156,12 +156,15 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	// 2. Setup initial Passkey
 	if subPath == "/setup-passkey" && r.Method == http.MethodPost {
 		var req struct {
-			InitToken         string `json:"initToken"`
-			Name              string `json:"name"`
-			CredentialID      string `json:"credentialId"`
-			PublicKeyDER      string `json:"publicKeyDer"`
-			AttestationObject string `json:"attestationObject"`
-			ClientDataJSON    string `json:"clientDataJSON"`
+			InitToken         string   `json:"initToken"`
+			Name              string   `json:"name"`
+			CredentialID      string   `json:"credentialId"`
+			PublicKeyDER      string   `json:"publicKeyDer"`
+			AuthenticatorData string   `json:"authenticatorData"`
+			AttestationObject string   `json:"attestationObject"`
+			ClientDataJSON    string   `json:"clientDataJSON"`
+			Attachment        string   `json:"attachment"`
+			Transports        []string `json:"transports"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -179,7 +182,8 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := h.store.SetupAdminPasskey(req.InitToken, req.CredentialID, pubKeyPEM, req.Name); err != nil {
+		meta := auth.ExtractPasskeyMetadata(req.AuthenticatorData, req.AttestationObject, req.Attachment, req.Transports)
+		if err := h.store.SetupAdminPasskey(req.InitToken, req.CredentialID, pubKeyPEM, req.Name, meta); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -225,12 +229,15 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	// 2c. Bind additional Passkey using temporary token
 	if subPath == "/bind-passkey" && r.Method == http.MethodPost {
 		var req struct {
-			BindToken         string `json:"bindToken"`
-			Name              string `json:"name"`
-			CredentialID      string `json:"credentialId"`
-			PublicKeyDER      string `json:"publicKeyDer"`
-			AttestationObject string `json:"attestationObject"`
-			ClientDataJSON    string `json:"clientDataJSON"`
+			BindToken         string   `json:"bindToken"`
+			Name              string   `json:"name"`
+			CredentialID      string   `json:"credentialId"`
+			PublicKeyDER      string   `json:"publicKeyDer"`
+			AuthenticatorData string   `json:"authenticatorData"`
+			AttestationObject string   `json:"attestationObject"`
+			ClientDataJSON    string   `json:"clientDataJSON"`
+			Attachment        string   `json:"attachment"`
+			Transports        []string `json:"transports"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -248,7 +255,8 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := h.store.AddAdminPasskey(req.BindToken, req.CredentialID, pubKeyPEM, req.Name); err != nil {
+		meta := auth.ExtractPasskeyMetadata(req.AuthenticatorData, req.AttestationObject, req.Attachment, req.Transports)
+		if err := h.store.AddAdminPasskey(req.BindToken, req.CredentialID, pubKeyPEM, req.Name, meta); err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, store.ErrInvalidBindToken) || errors.Is(err, store.ErrCredentialExists) {
 				status = http.StatusBadRequest
@@ -358,6 +366,11 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		type passkeyItem struct {
 			CredentialID string     `json:"credential_id"`
 			Name         string     `json:"name"`
+			Provider     string     `json:"provider,omitempty"`
+			AAGUID       string     `json:"aaguid,omitempty"`
+			Attachment   string     `json:"attachment,omitempty"`
+			BackedUp     bool       `json:"backed_up,omitempty"`
+			Transports   []string   `json:"transports,omitempty"`
 			SignCount    uint32     `json:"sign_count"`
 			CreatedAt    time.Time  `json:"created_at"`
 			LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
@@ -369,9 +382,18 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 				lu := c.LastUsedAt
 				lastUsed = &lu
 			}
+			provider := c.Provider
+			if provider == "" {
+				provider = auth.ResolvePasskeyProvider(c.AAGUID, c.Attachment, c.BackedUp)
+			}
 			items = append(items, passkeyItem{
 				CredentialID: c.ID,
 				Name:         c.Name,
+				Provider:     provider,
+				AAGUID:       c.AAGUID,
+				Attachment:   c.Attachment,
+				BackedUp:     c.BackedUp,
+				Transports:   c.Transports,
 				SignCount:    c.SignCount,
 				CreatedAt:    c.CreatedAt,
 				LastUsedAt:   lastUsed,

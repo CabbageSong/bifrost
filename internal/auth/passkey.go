@@ -150,6 +150,118 @@ func ExtractRPID(r *http.Request) string {
 	return host
 }
 
+var knownPasskeyProviders = map[string]string{
+	"ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4": "Google 密码管理器",
+	"fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "Apple 密码 (iCloud Keychain)",
+	"dd4ec289-e01d-41c9-bb89-70fa845d4bf2": "Apple 密码 (iCloud Keychain)",
+	"bada5566-a7aa-401f-bd96-45619a55120d": "1Password",
+	"d548826e-79b4-db40-a3d8-11116f7e8349": "Bitwarden",
+	"531126d6-e717-415c-9320-3d9aa6981239": "Dashlane",
+	"50726f74-6f6e-5061-7373-50726f746f6e": "Proton Pass",
+	"53414d53-554e-4700-0000-000000000000": "Samsung Pass",
+	"eaecdef2-1c31-5634-8639-f1cbd9c00a08": "KeePassDX",
+	"fdb141b2-5d84-443e-8a35-4698c205a502": "KeePassXC",
+	"08987058-cadc-4b81-b6e1-30de50dcbe96": "Windows Hello",
+	"9ddd1817-af5a-4672-a2b9-3e3dd95000a9": "Windows Hello",
+	"adce0002-35bc-c60a-648b-0b25f1f05503": "Chrome 浏览器本地",
+	"b5397666-4885-aa6b-cebf-e52262a439a2": "Chromium 浏览器本地",
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	if s == "" {
+		return nil, errors.New("empty")
+	}
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.StdEncoding.DecodeString(s)
+}
+
+func extractAuthDataFromAttestation(attestationB64 string) []byte {
+	raw, err := decodeBase64Flexible(attestationB64)
+	if err != nil {
+		return nil
+	}
+	marker := []byte{0x68, 'a', 'u', 't', 'h', 'D', 'a', 't', 'a'}
+	idx := strings.Index(string(raw), string(marker))
+	if idx < 0 {
+		return nil
+	}
+	pos := idx + len(marker)
+	if pos >= len(raw) {
+		return nil
+	}
+	hdr := raw[pos]
+	var dataLen int
+	var start int
+	switch {
+	case hdr >= 0x40 && hdr <= 0x57:
+		dataLen = int(hdr - 0x40)
+		start = pos + 1
+	case hdr == 0x58 && pos+1 < len(raw):
+		dataLen = int(raw[pos+1])
+		start = pos + 2
+	case hdr == 0x59 && pos+2 < len(raw):
+		dataLen = int(raw[pos+1])<<8 | int(raw[pos+2])
+		start = pos + 3
+	default:
+		return nil
+	}
+	if start+dataLen > len(raw) {
+		return nil
+	}
+	return raw[start : start+dataLen]
+}
+
+// ResolvePasskeyProvider maps an AAGUID UUID + attachment + backup flag to a readable provider description.
+func ResolvePasskeyProvider(aaguid, attachment string, backedUp bool) string {
+	if name, ok := knownPasskeyProviders[strings.ToLower(aaguid)]; ok {
+		return name
+	}
+	if aaguid != "" && aaguid != "00000000-0000-0000-0000-000000000000" {
+		return "未知密码器 (" + aaguid[:8] + ")"
+	}
+	if attachment == "cross-platform" {
+		return "跨设备 / 硬件安全密钥"
+	}
+	if backedUp {
+		return "云同步 Passkey"
+	}
+	if attachment == "platform" {
+		return "本机设备 / 浏览器内置"
+	}
+	return "未上报提供方"
+}
+
+// ExtractPasskeyMetadata parses AAGUID, backup flag, and provider label from registration response fields.
+func ExtractPasskeyMetadata(authDataB64, attestationB64, attachment string, transports []string) store.PasskeyMetadata {
+	meta := store.PasskeyMetadata{
+		Attachment: strings.TrimSpace(attachment),
+		Transports: transports,
+	}
+
+	var authData []byte
+	if authDataB64 != "" {
+		authData, _ = decodeBase64Flexible(authDataB64)
+	}
+	if len(authData) < 37 && attestationB64 != "" {
+		authData = extractAuthDataFromAttestation(attestationB64)
+	}
+
+	if len(authData) >= 33 {
+		flags := authData[32]
+		meta.BackedUp = (flags & 0x10) != 0
+		hasAttestedCredData := (flags & 0x40) != 0
+		if hasAttestedCredData && len(authData) >= 53 {
+			g := authData[37:53]
+			meta.AAGUID = fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", g[0:4], g[4:6], g[6:8], g[8:10], g[10:16])
+		}
+	}
+
+	meta.Provider = ResolvePasskeyProvider(meta.AAGUID, meta.Attachment, meta.BackedUp)
+	return meta
+}
+
 // VerifyWebAuthnAssertion verifies the assertion signature of navigator.credentials.get
 func VerifyWebAuthnAssertion(
 	authDataB64, clientDataJSONB64, signatureB64 string,
