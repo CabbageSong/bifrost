@@ -368,7 +368,11 @@
               { type: "public-key", alg: -7 },   // ES256
               { type: "public-key", alg: -257 }, // RS256
             ],
-            authenticatorSelection: { userVerification: "preferred" },
+            authenticatorSelection: {
+              residentKey: "required",
+              requireResidentKey: true,
+              userVerification: "preferred",
+            },
             timeout: 60000,
             attestation: "none",
           },
