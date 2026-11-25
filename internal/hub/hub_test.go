@@ -208,8 +208,8 @@ func TestSubdomainRoomRouting(t *testing.T) {
 		req.Host = host
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "room_A_shell") {
-			t.Fatalf("Host %s expected room_A shell, got %d %s", host, w.Code, w.Body.String())
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "room_A_shell") || !strings.Contains(w.Body.String(), `window.__STARBASE_ROOM__="room_A"`) {
+			t.Fatalf("Host %s expected room_A shell with __STARBASE_ROOM__, got %d %s", host, w.Code, w.Body.String())
 		}
 
 		assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)

@@ -233,6 +233,15 @@ func ensureBaseHref(html []byte) []byte {
 	return html
 }
 
+func injectStarbaseRoom(html []byte, roomID string) []byte {
+	roomJSON, _ := json.Marshal(roomID)
+	tag := []byte(fmt.Sprintf(`<script>window.__STARBASE_ROOM__=%s;</script>`, roomJSON))
+	if bytes.Contains(html, []byte(`<head>`)) {
+		return bytes.Replace(html, []byte(`<head>`), append([]byte(`<head>`), tag...), 1)
+	}
+	return append(tag, html...)
+}
+
 func (h *Hub) getOrCreateRoom(roomID string) *Room {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -869,6 +878,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			htmlBytes = bytes.Replace(htmlBytes, []byte(`<base href="./">`), []byte(`<base href="/">`), 1)
+			htmlBytes = injectStarbaseRoom(htmlBytes, rm.ID)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
