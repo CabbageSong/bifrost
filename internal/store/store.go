@@ -15,11 +15,15 @@ import (
 )
 
 var (
-	ErrDeviceNotFound  = errors.New("device not found")
-	ErrDeviceDisabled  = errors.New("device is disabled")
-	ErrAlreadyInit     = errors.New("admin passkey already initialized")
-	ErrInvalidToken    = errors.New("invalid or expired init token")
-	ErrAdminNotInit    = errors.New("admin passkey not initialized")
+	ErrDeviceNotFound          = errors.New("device not found")
+	ErrDeviceDisabled          = errors.New("device is disabled")
+	ErrAlreadyInit             = errors.New("admin passkey already initialized")
+	ErrInvalidToken            = errors.New("invalid or expired init token")
+	ErrAdminNotInit            = errors.New("admin passkey not initialized")
+	ErrInvalidBindToken        = errors.New("invalid or expired temporary bind token")
+	ErrCredentialExists        = errors.New("passkey credential already registered")
+	ErrCredentialNotFound      = errors.New("passkey credential not found")
+	ErrCannotDeleteLastPasskey = errors.New("cannot delete the last remaining passkey")
 )
 
 // Device represents a registered Host device bound to a specific Room.
@@ -31,15 +35,30 @@ type Device struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// AdminAuth stores single-user WebAuthn root of trust configuration.
+// PasskeyCredential represents one registered WebAuthn authenticator credential for the single root admin.
+type PasskeyCredential struct {
+	ID           string    `json:"credential_id"`
+	PublicKeyPEM string    `json:"public_key_pem"`
+	SignCount    uint32    `json:"sign_count,omitempty"`
+	Name         string    `json:"name,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastUsedAt   time.Time `json:"last_used_at,omitempty"`
+}
+
+// AdminAuth stores single-user WebAuthn root of trust configuration (supporting multiple coexisting passkeys).
 type AdminAuth struct {
-	Initialized        bool      `json:"initialized"`
-	InitToken          string    `json:"init_token,omitempty"`
-	InitTokenCreatedAt time.Time `json:"init_token_created_at,omitempty"`
-	CredentialID       string    `json:"credential_id,omitempty"` // base64url encoded credential ID
-	PublicKeyPEM       string    `json:"public_key_pem,omitempty"` // PEM SPKI
-	SignCount          uint32    `json:"sign_count,omitempty"`
-	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+	Initialized        bool                `json:"initialized"`
+	InitToken          string              `json:"init_token,omitempty"`
+	InitTokenCreatedAt time.Time           `json:"init_token_created_at,omitempty"`
+	BindToken          string              `json:"bind_token,omitempty"`
+	BindTokenExpiresAt time.Time           `json:"bind_token_expires_at,omitempty"`
+	Credentials        []PasskeyCredential `json:"credentials,omitempty"`
+
+	// Legacy single-credential fields retained only for automatic migration when loading older db files.
+	CredentialID string    `json:"credential_id,omitempty"`
+	PublicKeyPEM string    `json:"public_key_pem,omitempty"`
+	SignCount    uint32    `json:"sign_count,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
 }
 
 type dataModel struct {
@@ -47,17 +66,17 @@ type dataModel struct {
 	Devices map[string]*Device `json:"devices"`
 }
 
-// Store provides thread-safe persistent storage for Admin Passkey and Device-Room bindings.
+// Store provides thread-safe persistent storage for Admin Passkeys and Device-Room bindings.
 type Store struct {
 	mu       sync.RWMutex
 	filePath string
 	data     dataModel
 }
 
-func generateInitToken() string {
+func generatePrefixedToken(prefix string) string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
-	return "init_token_" + hex.EncodeToString(b)
+	return prefix + hex.EncodeToString(b)
 }
 
 // NormalizePubKey strips whitespaces and normalizes case if it's hex.
@@ -97,10 +116,32 @@ func NewStore(dataDir string) (*Store, error) {
 		s.data.Devices = make(map[string]*Device)
 	}
 
+	// Migrate legacy single-credential admin schema into Credentials slice
+	if s.data.Admin.Initialized && s.data.Admin.CredentialID != "" && len(s.data.Admin.Credentials) == 0 {
+		createdAt := s.data.Admin.UpdatedAt
+		if createdAt.IsZero() {
+			createdAt = time.Now()
+		}
+		s.data.Admin.Credentials = []PasskeyCredential{
+			{
+				ID:           s.data.Admin.CredentialID,
+				PublicKeyPEM: s.data.Admin.PublicKeyPEM,
+				SignCount:    s.data.Admin.SignCount,
+				Name:         "Default Passkey",
+				CreatedAt:    createdAt,
+			},
+		}
+		s.data.Admin.CredentialID = ""
+		s.data.Admin.PublicKeyPEM = ""
+		s.data.Admin.SignCount = 0
+		_ = s.saveLocked()
+		log.Printf("[STORE] Migrated legacy admin passkey into multi-passkey list")
+	}
+
 	// First boot check: if admin is not initialized, generate and print INIT_TOKEN
 	if !s.data.Admin.Initialized {
 		if s.data.Admin.InitToken == "" {
-			s.data.Admin.InitToken = generateInitToken()
+			s.data.Admin.InitToken = generatePrefixedToken("init_token_")
 			s.data.Admin.InitTokenCreatedAt = time.Now()
 			_ = s.saveLocked()
 		}
@@ -140,7 +181,12 @@ func (s *Store) saveLocked() error {
 func (s *Store) GetAdminAuth() AdminAuth {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.data.Admin
+	cp := s.data.Admin
+	if len(s.data.Admin.Credentials) > 0 {
+		cp.Credentials = make([]PasskeyCredential, len(s.data.Admin.Credentials))
+		copy(cp.Credentials, s.data.Admin.Credentials)
+	}
+	return cp
 }
 
 // VerifyInitToken validates the one-time setup token.
@@ -153,8 +199,8 @@ func (s *Store) VerifyInitToken(token string) bool {
 	return s.data.Admin.InitToken != "" && s.data.Admin.InitToken == strings.TrimSpace(token)
 }
 
-// SetupAdminPasskey records admin passkey credentials and permanently destroys INIT_TOKEN.
-func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM string) error {
+// SetupAdminPasskey records the first admin passkey credential and permanently destroys INIT_TOKEN.
+func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -164,24 +210,183 @@ func (s *Store) SetupAdminPasskey(initToken, credID, pubKeyPEM string) error {
 	if s.data.Admin.InitToken == "" || s.data.Admin.InitToken != strings.TrimSpace(initToken) {
 		return ErrInvalidToken
 	}
+	if credID == "" || pubKeyPEM == "" {
+		return errors.New("credentialId and publicKeyPEM are required")
+	}
 
+	label := strings.TrimSpace(name)
+	if label == "" {
+		label = "Primary Passkey"
+	}
+
+	now := time.Now()
 	s.data.Admin.Initialized = true
 	s.data.Admin.InitToken = "" // Zero & destroy token
-	s.data.Admin.CredentialID = credID
-	s.data.Admin.PublicKeyPEM = pubKeyPEM
-	s.data.Admin.SignCount = 0
-	s.data.Admin.UpdatedAt = time.Now()
+	s.data.Admin.Credentials = []PasskeyCredential{
+		{
+			ID:           credID,
+			PublicKeyPEM: pubKeyPEM,
+			SignCount:    0,
+			Name:         label,
+			CreatedAt:    now,
+		},
+	}
+	s.data.Admin.UpdatedAt = now
 
 	log.Printf("[STORE] Admin Passkey setup complete! INIT_TOKEN destroyed.")
 	return s.saveLocked()
 }
 
-// UpdateSignCount updates WebAuthn counter to prevent authenticator clones.
-func (s *Store) UpdateSignCount(count uint32) error {
+// GenerateBindToken creates a single-use, time-limited temporary token for adding another Passkey to root.
+func (s *Store) GenerateBindToken(ttl time.Duration) (string, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data.Admin.SignCount = count
+
+	if !s.data.Admin.Initialized {
+		return "", time.Time{}, ErrAdminNotInit
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+
+	tok := generatePrefixedToken("bind_token_")
+	exp := time.Now().Add(ttl)
+	s.data.Admin.BindToken = tok
+	s.data.Admin.BindTokenExpiresAt = exp
+	if err := s.saveLocked(); err != nil {
+		return "", time.Time{}, err
+	}
+	return tok, exp, nil
+}
+
+// VerifyBindToken validates whether the temporary bind token is active and unexpired.
+func (s *Store) VerifyBindToken(token string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.data.Admin.Initialized || s.data.Admin.BindToken == "" {
+		return false
+	}
+	if time.Now().After(s.data.Admin.BindTokenExpiresAt) {
+		return false
+	}
+	return s.data.Admin.BindToken == strings.TrimSpace(token)
+}
+
+// RevokeBindToken invalidates any active temporary bind token.
+func (s *Store) RevokeBindToken() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Admin.BindToken = ""
+	s.data.Admin.BindTokenExpiresAt = time.Time{}
 	return s.saveLocked()
+}
+
+// AddAdminPasskey adds a new passkey credential to the single root admin using a temporary bind token.
+func (s *Store) AddAdminPasskey(bindToken, credID, pubKeyPEM, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.data.Admin.Initialized {
+		return ErrAdminNotInit
+	}
+	if s.data.Admin.BindToken == "" || time.Now().After(s.data.Admin.BindTokenExpiresAt) || s.data.Admin.BindToken != strings.TrimSpace(bindToken) {
+		return ErrInvalidBindToken
+	}
+	if credID == "" || pubKeyPEM == "" {
+		return errors.New("credentialId and publicKeyPEM are required")
+	}
+	for _, existing := range s.data.Admin.Credentials {
+		if existing.ID == credID {
+			return ErrCredentialExists
+		}
+	}
+
+	label := strings.TrimSpace(name)
+	if label == "" {
+		label = fmt.Sprintf("Passkey #%d", len(s.data.Admin.Credentials)+1)
+	}
+
+	now := time.Now()
+	s.data.Admin.Credentials = append(s.data.Admin.Credentials, PasskeyCredential{
+		ID:           credID,
+		PublicKeyPEM: pubKeyPEM,
+		SignCount:    0,
+		Name:         label,
+		CreatedAt:    now,
+	})
+	s.data.Admin.BindToken = ""
+	s.data.Admin.BindTokenExpiresAt = time.Time{}
+	s.data.Admin.UpdatedAt = now
+
+	log.Printf("[STORE] Added new admin Passkey (%s), total=%d. Temporary bind token destroyed.", label, len(s.data.Admin.Credentials))
+	return s.saveLocked()
+}
+
+// ListPasskeys returns all bound passkey credentials for the root admin.
+func (s *Store) ListPasskeys() []PasskeyCredential {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res := make([]PasskeyCredential, len(s.data.Admin.Credentials))
+	copy(res, s.data.Admin.Credentials)
+	return res
+}
+
+// GetPasskey looks up a bound passkey credential by credential ID.
+func (s *Store) GetPasskey(credID string) (*PasskeyCredential, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.data.Admin.Credentials {
+		if c.ID == credID {
+			cp := c
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+// DeletePasskey removes a bound passkey credential unless it is the last one.
+func (s *Store) DeletePasskey(credID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.data.Admin.Credentials) <= 1 {
+		for _, c := range s.data.Admin.Credentials {
+			if c.ID == credID {
+				return ErrCannotDeleteLastPasskey
+			}
+		}
+		return ErrCredentialNotFound
+	}
+
+	idx := -1
+	for i, c := range s.data.Admin.Credentials {
+		if c.ID == credID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ErrCredentialNotFound
+	}
+
+	s.data.Admin.Credentials = append(s.data.Admin.Credentials[:idx], s.data.Admin.Credentials[idx+1:]...)
+	s.data.Admin.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+// UpdateSignCount updates WebAuthn counter and last used time for a specific credential.
+func (s *Store) UpdateSignCount(credID string, count uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for i := range s.data.Admin.Credentials {
+		if s.data.Admin.Credentials[i].ID == credID || (credID == "" && len(s.data.Admin.Credentials) == 1) {
+			s.data.Admin.Credentials[i].SignCount = count
+			s.data.Admin.Credentials[i].LastUsedAt = now
+			return s.saveLocked()
+		}
+	}
+	return ErrCredentialNotFound
 }
 
 // UpsertDevice adds or updates a device-room mapping.

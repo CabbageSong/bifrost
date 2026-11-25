@@ -153,6 +153,7 @@ func ExtractRPID(r *http.Request) string {
 // VerifyWebAuthnAssertion verifies the assertion signature of navigator.credentials.get
 func VerifyWebAuthnAssertion(
 	authDataB64, clientDataJSONB64, signatureB64 string,
+	credID string,
 	adminPubPEM string,
 	expectedChallenge string,
 	expectedRPID string,
@@ -220,7 +221,7 @@ func VerifyWebAuthnAssertion(
 
 	// 4. Update sign count
 	signCount := uint32(authData[33])<<24 | uint32(authData[34])<<16 | uint32(authData[35])<<8 | uint32(authData[36])
-	_ = st.UpdateSignCount(signCount)
+	_ = st.UpdateSignCount(credID, signCount)
 
 	return nil
 }

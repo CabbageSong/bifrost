@@ -15,7 +15,10 @@ import (
 	"github.com/deepseek-ai/dsh-webrtc-server/internal/web"
 )
 
-const sessionCookieName = "starbase_admin_session"
+const (
+	sessionCookieName = "starbase_admin_session"
+	bindTokenTTL      = 10 * time.Minute
+)
 
 func (h *Hub) getAdminSession(r *http.Request) string {
 	cookie, err := r.Cookie(sessionCookieName)
@@ -66,6 +69,34 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"message": msg})
 }
 
+func extractPasskeyPublicKey(publicKeyDER, attestationObject string) (string, error) {
+	if publicKeyDER != "" {
+		derBytes, err := base64.RawURLEncoding.DecodeString(publicKeyDER)
+		if err != nil {
+			derBytes, _ = base64.StdEncoding.DecodeString(publicKeyDER)
+		}
+		if len(derBytes) > 0 {
+			if _, err := x509.ParsePKIXPublicKey(derBytes); err == nil {
+				block := &pem.Block{Type: "PUBLIC KEY", Bytes: derBytes}
+				return string(pem.EncodeToMemory(block)), nil
+			}
+			if ecPub, err := auth.ParseECPublicKey(string(derBytes)); err == nil {
+				return auth.EncodeECPublicKeyPEM(ecPub)
+			}
+		}
+		if ecPub, err := auth.ParseECPublicKey(publicKeyDER); err == nil {
+			return auth.EncodeECPublicKeyPEM(ecPub)
+		}
+	}
+
+	if attestationObject != "" {
+		if pubPEM, err := extractPublicKeyFromAttestation(attestationObject); err == nil {
+			return pubPEM, nil
+		}
+	}
+	return "", errors.New("Failed to extract WebAuthn public key from browser response")
+}
+
 func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	cleanPath := strings.TrimSuffix(r.URL.Path, "/")
 
@@ -85,11 +116,12 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"initialized":   admin.Initialized,
 			"authenticated": authed,
+			"passkeyCount":  len(admin.Credentials),
 		})
 		return
 	}
 
-	// 1. Setup challenge
+	// 1. Setup challenge (initial root passkey)
 	if cleanPath == "/api/admin/setup-challenge" && r.Method == http.MethodPost {
 		var req struct {
 			InitToken string `json:"initToken"`
@@ -113,10 +145,11 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Setup Passkey
+	// 2. Setup initial Passkey
 	if cleanPath == "/api/admin/setup-passkey" && r.Method == http.MethodPost {
 		var req struct {
 			InitToken         string `json:"initToken"`
+			Name              string `json:"name"`
 			CredentialID      string `json:"credentialId"`
 			PublicKeyDER      string `json:"publicKeyDer"`
 			AttestationObject string `json:"attestationObject"`
@@ -132,41 +165,13 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var pubKeyPEM string
-		if req.PublicKeyDER != "" {
-			derBytes, err := base64.RawURLEncoding.DecodeString(req.PublicKeyDER)
-			if err != nil {
-				derBytes, _ = base64.StdEncoding.DecodeString(req.PublicKeyDER)
-			}
-			if len(derBytes) > 0 {
-				if _, err := x509.ParsePKIXPublicKey(derBytes); err == nil {
-					block := &pem.Block{Type: "PUBLIC KEY", Bytes: derBytes}
-					pubKeyPEM = string(pem.EncodeToMemory(block))
-				} else if ecPub, err := auth.ParseECPublicKey(string(derBytes)); err == nil {
-					pubKeyPEM, _ = auth.EncodeECPublicKeyPEM(ecPub)
-				}
-			}
-			if pubKeyPEM == "" {
-				if ecPub, err := auth.ParseECPublicKey(req.PublicKeyDER); err == nil {
-					pubKeyPEM, _ = auth.EncodeECPublicKeyPEM(ecPub)
-				}
-			}
-		}
-
-		if pubKeyPEM == "" && req.AttestationObject != "" {
-			// Extract public key from raw attestation/authData if client didn't supply DER
-			pubPEM, err := extractPublicKeyFromAttestation(req.AttestationObject)
-			if err == nil {
-				pubKeyPEM = pubPEM
-			}
-		}
-
-		if pubKeyPEM == "" {
-			writeError(w, http.StatusBadRequest, "Failed to extract WebAuthn public key from browser response")
+		pubKeyPEM, err := extractPasskeyPublicKey(req.PublicKeyDER, req.AttestationObject)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 
-		if err := h.store.SetupAdminPasskey(req.InitToken, req.CredentialID, pubKeyPEM); err != nil {
+		if err := h.store.SetupAdminPasskey(req.InitToken, req.CredentialID, pubKeyPEM, req.Name); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -178,19 +183,97 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Login challenge
+	// 2b. Bind challenge (temporary token for adding extra Passkey to root)
+	if cleanPath == "/api/admin/bind-challenge" && r.Method == http.MethodPost {
+		var req struct {
+			BindToken string `json:"bindToken"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+		if !h.store.VerifyBindToken(req.BindToken) {
+			writeError(w, http.StatusForbidden, "Invalid or expired temporary bind token")
+			return
+		}
+
+		creds := h.store.ListPasskeys()
+		excludeIds := make([]string, 0, len(creds))
+		for _, c := range creds {
+			excludeIds = append(excludeIds, c.ID)
+		}
+
+		challenge := h.sessions.CreateChallenge(req.BindToken)
+		rpId := auth.ExtractRPID(r)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"challenge":            challenge,
+			"rpId":                 rpId,
+			"userId":               base64.RawURLEncoding.EncodeToString([]byte("admin")),
+			"excludeCredentialIds": excludeIds,
+		})
+		return
+	}
+
+	// 2c. Bind additional Passkey using temporary token
+	if cleanPath == "/api/admin/bind-passkey" && r.Method == http.MethodPost {
+		var req struct {
+			BindToken         string `json:"bindToken"`
+			Name              string `json:"name"`
+			CredentialID      string `json:"credentialId"`
+			PublicKeyDER      string `json:"publicKeyDer"`
+			AttestationObject string `json:"attestationObject"`
+			ClientDataJSON    string `json:"clientDataJSON"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+
+		if !h.store.VerifyBindToken(req.BindToken) {
+			writeError(w, http.StatusForbidden, "Invalid or expired temporary bind token")
+			return
+		}
+
+		pubKeyPEM, err := extractPasskeyPublicKey(req.PublicKeyDER, req.AttestationObject)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		if err := h.store.AddAdminPasskey(req.BindToken, req.CredentialID, pubKeyPEM, req.Name); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrInvalidBindToken) || errors.Is(err, store.ErrCredentialExists) {
+				status = http.StatusBadRequest
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+
+		// Establish session for the newly bound authenticator's browser
+		sessionTok := h.sessions.CreateSession()
+		h.setAdminSession(w, sessionTok)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	// 3. Login challenge (supports any bound passkey credential)
 	if cleanPath == "/api/admin/login-challenge" && r.Method == http.MethodPost {
 		admin := h.store.GetAdminAuth()
-		if !admin.Initialized {
+		if !admin.Initialized || len(admin.Credentials) == 0 {
 			writeError(w, http.StatusBadRequest, "Platform not yet initialized")
 			return
 		}
+		credIDs := make([]string, 0, len(admin.Credentials))
+		for _, c := range admin.Credentials {
+			credIDs = append(credIDs, c.ID)
+		}
 		challenge := h.sessions.CreateChallenge("")
 		rpId := auth.ExtractRPID(r)
-		writeJSON(w, http.StatusOK, map[string]string{
-			"challenge":    challenge,
-			"rpId":         rpId,
-			"credentialId": admin.CredentialID,
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"challenge":     challenge,
+			"rpId":          rpId,
+			"credentialIds": credIDs,
+			"credentialId":  credIDs[0],
 		})
 		return
 	}
@@ -220,13 +303,19 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		admin := h.store.GetAdminAuth()
+		cred, found := h.store.GetPasskey(req.CredentialID)
+		if !found {
+			writeError(w, http.StatusUnauthorized, "Unknown passkey credential")
+			return
+		}
+
 		rpId := auth.ExtractRPID(r)
 		if err := auth.VerifyWebAuthnAssertion(
 			req.AuthenticatorData,
 			req.ClientDataJSON,
 			req.Signature,
-			admin.PublicKeyPEM,
+			cred.ID,
+			cred.PublicKeyPEM,
 			cData.Challenge,
 			rpId,
 			h.store,
@@ -252,6 +341,90 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 
 	// All endpoints below require active admin authentication
 	if !h.requireAdminAuth(w, r) {
+		return
+	}
+
+	// 5a. List Passkeys & active temporary bind token state
+	if cleanPath == "/api/admin/passkeys" && r.Method == http.MethodGet {
+		admin := h.store.GetAdminAuth()
+		type passkeyItem struct {
+			CredentialID string     `json:"credential_id"`
+			Name         string     `json:"name"`
+			SignCount    uint32     `json:"sign_count"`
+			CreatedAt    time.Time  `json:"created_at"`
+			LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
+		}
+		items := make([]passkeyItem, 0, len(admin.Credentials))
+		for _, c := range admin.Credentials {
+			var lastUsed *time.Time
+			if !c.LastUsedAt.IsZero() {
+				lu := c.LastUsedAt
+				lastUsed = &lu
+			}
+			items = append(items, passkeyItem{
+				CredentialID: c.ID,
+				Name:         c.Name,
+				SignCount:    c.SignCount,
+				CreatedAt:    c.CreatedAt,
+				LastUsedAt:   lastUsed,
+			})
+		}
+
+		activeBind := admin.BindToken != "" && time.Now().Before(admin.BindTokenExpiresAt)
+		resp := map[string]interface{}{
+			"passkeys":        items,
+			"bindTokenActive": activeBind,
+		}
+		if activeBind {
+			resp["bindToken"] = admin.BindToken
+			resp["bindTokenExpiresAt"] = admin.BindTokenExpiresAt
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	// 5b. Generate temporary bind token for adding a new Passkey
+	if cleanPath == "/api/admin/passkeys/bind-token" && r.Method == http.MethodPost {
+		tok, exp, err := h.store.GenerateBindToken(bindTokenTTL)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"bindToken": tok,
+			"expiresAt": exp,
+		})
+		return
+	}
+
+	// 5c. Revoke active temporary bind token
+	if cleanPath == "/api/admin/passkeys/revoke-token" && r.Method == http.MethodPost {
+		if err := h.store.RevokeBindToken(); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	// 5d. Delete a specific Passkey (cannot delete the last remaining one)
+	if cleanPath == "/api/admin/passkeys/delete" && r.Method == http.MethodPost {
+		var req struct {
+			CredentialID string `json:"credentialId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+		if err := h.store.DeletePasskey(req.CredentialID); err != nil {
+			status := http.StatusNotFound
+			if errors.Is(err, store.ErrCannotDeleteLastPasskey) {
+				status = http.StatusBadRequest
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
 

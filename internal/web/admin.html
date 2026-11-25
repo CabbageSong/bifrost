@@ -161,6 +161,20 @@
     .alert-info { background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--primary); }
     .alert-warn { background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); color: var(--warning); }
     .alert-danger { background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--danger); }
+    .token-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      margin-top: 12px;
+      margin-bottom: 12px;
+    }
+    .row-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -178,13 +192,15 @@
     <div id="view-init" class="card hidden">
       <h2>🛡️ 首次运行：管理员 Passkey 初始化</h2>
       <div class="alert alert-info">
-        检测到平台尚未初始化管理员根信任。请查看服务端启动终端高亮打印的 <code>INIT_TOKEN</code> 并输入，以调用系统指纹/面容/硬件 Key (WebAuthn) 绑定管理员身份。
+        检测到平台尚未初始化管理员根信任。请查看服务端启动终端高亮打印的 <code>INIT_TOKEN</code> 并输入，以调用密码器 (WebAuthn Passkey) 绑定管理员身份。
       </div>
       <div>
         <label>控制台一次性初始化令牌 (INIT_TOKEN)</label>
         <input type="text" id="init-token-input" placeholder="init_token_xxxx..." autocomplete="off">
-        <button class="btn btn-primary" id="btn-setup-passkey" style="width:100%;">
-          🔑 调用系统 Passkey 绑定根管理员
+        <label>密码器名称/备注 (可选)</label>
+        <input type="text" id="init-passkey-name" placeholder="例如: 手机 Bitwarden / iPhone Face ID / YubiKey">
+        <button class="btn btn-primary" id="btn-setup-passkey" style="width:100%;justify-content:center;">
+          🔑 选择密码器并绑定根管理员
         </button>
       </div>
     </div>
@@ -193,11 +209,36 @@
     <div id="view-login" class="card hidden" style="max-width:460px;margin:60px auto;">
       <h2 style="justify-content:center;">🔐 管理员 Passkey 身份校验</h2>
       <p style="color:var(--text-muted);font-size:14px;text-align:center;margin-bottom:24px;">
-        单用户无密码 WebAuthn 根鉴权。请使用注册的指纹、Face ID 或硬件安全钥匙登录。
+        单用户无密码 WebAuthn 根鉴权（支持多密码器共存）。请使用已绑定的密码器或硬件安全钥匙登录。
       </p>
       <button class="btn btn-primary" id="btn-login-passkey" style="width:100%;padding:12px;font-size:15px;justify-content:center;">
         👆 使用 Passkey 鉴权登录
       </button>
+      <div style="text-align:center;margin-top:16px;">
+        <button class="btn btn-secondary btn-sm" id="btn-show-bind-view">
+          🔑 我有临时绑定令牌，添加新密码器
+        </button>
+      </div>
+    </div>
+
+    <!-- View 2b: Add New Passkey with Temporary Bind Token -->
+    <div id="view-bind" class="card hidden" style="max-width:520px;margin:40px auto;">
+      <h2>🔑 使用临时令牌添加新密码器</h2>
+      <div class="alert alert-info">
+        输入 Root 管理员生成的一次性临时绑定令牌 (<code>bind_token_...</code>)，即可为同一个 Root 账户绑定新的 Passkey 密码器（原有密码器继续有效）。
+      </div>
+      <div>
+        <label>临时绑定令牌 (Bind Token)</label>
+        <input type="text" id="bind-token-input" placeholder="bind_token_xxxx..." autocomplete="off">
+        <label>新密码器名称/备注 (可选)</label>
+        <input type="text" id="bind-passkey-name" placeholder="例如: 备用手机 / Bitwarden / YubiKey">
+        <div style="display:flex;gap:10px;">
+          <button class="btn btn-secondary" id="btn-back-login" style="flex:1;justify-content:center;">返回登录</button>
+          <button class="btn btn-primary" id="btn-bind-passkey" style="flex:2;justify-content:center;">
+            🔑 选择密码器并绑定
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- View 3: Dashboard -->
@@ -214,6 +255,52 @@
         <div class="stat-box">
           <div class="stat-label">当前在线房间</div>
           <div class="stat-val" id="stat-rooms">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">已绑定密码器</div>
+          <div class="stat-val" id="stat-passkeys">0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:12px;">
+          <h2 style="margin-bottom:0;">🔑 管理员 Passkey 管理（单用户 · 多密码器共存）</h2>
+          <button class="btn btn-primary" id="btn-gen-bind-token">＋ 生成临时绑定令牌</button>
+        </div>
+        <p style="color:var(--text-muted);font-size:13px;margin-bottom:12px;">
+          可生成有效期 10 分钟的单次临时令牌，在其他手机、浏览器或本机添加新的 Passkey 密码器作为备用或跨设备登录凭证。
+        </p>
+
+        <div id="bind-token-panel" class="token-box hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <span class="badge badge-online">临时绑定令牌有效中</span>
+            <span id="bind-token-expiry" style="font-size:12px;color:var(--text-muted);"></span>
+          </div>
+          <div class="mono" id="bind-token-value" style="font-size:13px;word-break:break-all;margin-bottom:10px;color:var(--primary);"></div>
+          <div class="row-actions">
+            <button class="btn btn-secondary btn-sm" id="btn-copy-bind-token">复制令牌</button>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-bind-link">复制直达绑定链接 (发到手机打开)</button>
+            <button class="btn btn-primary btn-sm" id="btn-bind-here">立即在当前设备绑定</button>
+            <button class="btn btn-danger btn-sm" id="btn-revoke-bind-token">作废令牌</button>
+          </div>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>密码器名称</th>
+                <th>Credential ID</th>
+                <th>签名计数</th>
+                <th>绑定时间</th>
+                <th>最近使用</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="passkeys-tbody">
+              <tr><td colspan="6" style="text-align:center;color:var(--text-muted);">加载中...</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -274,7 +361,7 @@
         <textarea id="modal-pubkey" rows="3" placeholder="从设备日志中复制 04... 格式公钥或 PEM 字符串" class="mono"></textarea>
 
         <label>绑定目标房间 (Room ID)</label>
-        <input type="text" id="modal-room-id" placeholder="例如: living-room 或 cam-01">
+        <input type="text" id="modal-room-id" placeholder="例如: room_A 或 cam-01">
 
         <label>设备别名/备注 (可选)</label>
         <input type="text" id="modal-remark" placeholder="例如: 客厅监控 Host">
@@ -288,7 +375,18 @@
   </div>
 
   <script>
-    // Utilities for Base64URL conversions
+    const ADMIN_PATH = window.location.pathname.replace(/\/+$/, '') || '/admin';
+    const API_BASE = '/api' + ADMIN_PATH;
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     function bufferToBase64Url(buffer) {
       const bytes = new Uint8Array(buffer);
       let binary = '';
@@ -305,10 +403,25 @@
       return bytes.buffer;
     }
 
+    function getQueryBindToken() {
+      const params = new URLSearchParams(window.location.search);
+      return (params.get('bind_token') || '').trim();
+    }
+
+    function clearQueryBindToken() {
+      if (window.location.search.includes('bind_token=')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    }
+
+    let forceBindView = false;
+    let currentState = { initialized: false, authenticated: false };
+
     async function checkStatus() {
       try {
-        const res = await fetch('/api/admin/status');
+        const res = await fetch(`${API_BASE}/status`);
         const data = await res.json();
+        currentState = data;
         renderView(data);
       } catch (err) {
         console.error('Failed to query admin status:', err);
@@ -318,32 +431,86 @@
     function renderView(state) {
       document.getElementById('view-init').classList.add('hidden');
       document.getElementById('view-login').classList.add('hidden');
+      document.getElementById('view-bind').classList.add('hidden');
       document.getElementById('view-dashboard').classList.add('hidden');
       const userCtrl = document.getElementById('user-controls');
       userCtrl.innerHTML = '';
 
+      const queryBind = getQueryBindToken();
+      if (state.initialized && queryBind && !state.authenticated) {
+        document.getElementById('bind-token-input').value = queryBind;
+        forceBindView = true;
+      }
+
       if (!state.initialized) {
         document.getElementById('view-init').classList.remove('hidden');
+      } else if (forceBindView) {
+        document.getElementById('view-bind').classList.remove('hidden');
+        if (state.authenticated) {
+          document.getElementById('btn-back-login').textContent = '返回控制台';
+        } else {
+          document.getElementById('btn-back-login').textContent = '返回登录';
+        }
       } else if (!state.authenticated) {
         document.getElementById('view-login').classList.remove('hidden');
       } else {
         document.getElementById('view-dashboard').classList.remove('hidden');
         userCtrl.innerHTML = `<button class="btn btn-secondary btn-sm" id="btn-logout">退出登录</button>`;
         document.getElementById('btn-logout').onclick = async () => {
-          await fetch('/api/admin/logout', { method: 'POST' });
+          await fetch(`${API_BASE}/logout`, { method: 'POST' });
           checkStatus();
         };
         loadDashboardData();
       }
     }
 
+    async function createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds = []) {
+      const publicKey = {
+        challenge: base64UrlToBuffer(challenge),
+        rp: { name: "Starbase WebRTC Room Admin", id: rpId },
+        user: {
+          id: base64UrlToBuffer(userId || 'YWRtaW4='),
+          name: "admin",
+          displayName: "Root Administrator",
+        },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },   // ES256
+          { type: "public-key", alg: -257 }, // RS256
+        ],
+        authenticatorSelection: {
+          residentKey: "required",
+          requireResidentKey: true,
+          userVerification: "preferred",
+        },
+        timeout: 60000,
+        attestation: "none",
+      };
+
+      if (Array.isArray(excludeCredentialIds) && excludeCredentialIds.length > 0) {
+        publicKey.excludeCredentials = excludeCredentialIds.map((id) => ({
+          id: base64UrlToBuffer(id),
+          type: 'public-key',
+        }));
+      }
+
+      const credential = await navigator.credentials.create({ publicKey });
+      const rawPubKey = credential.response.getPublicKey ? credential.response.getPublicKey() : null;
+      return {
+        credentialId: credential.id,
+        publicKeyDer: rawPubKey ? bufferToBase64Url(rawPubKey) : '',
+        attestationObject: bufferToBase64Url(credential.response.attestationObject),
+        clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+      };
+    }
+
     // Step 1: Initial Passkey Setup
     document.getElementById('btn-setup-passkey').onclick = async () => {
       const token = document.getElementById('init-token-input').value.trim();
+      const name = document.getElementById('init-passkey-name').value.trim();
       if (!token) return alert('请输入控制台打印的 INIT_TOKEN');
 
       try {
-        const challengeRes = await fetch('/api/admin/setup-challenge', {
+        const challengeRes = await fetch(`${API_BASE}/setup-challenge`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ initToken: token }),
@@ -353,46 +520,15 @@
           return alert('请求校验失败: ' + (err.message || 'Token 无效'));
         }
         const { challenge, rpId, userId } = await challengeRes.json();
+        const credPayload = await createPasskeyCredential(challenge, rpId, userId);
 
-        // WebAuthn registration call
-        const credential = await navigator.credentials.create({
-          publicKey: {
-            challenge: base64UrlToBuffer(challenge),
-            rp: { name: "Starbase WebRTC Room Admin", id: rpId },
-            user: {
-              id: base64UrlToBuffer(userId || 'YWRtaW4='),
-              name: "admin",
-              displayName: "Root Administrator",
-            },
-            pubKeyCredParams: [
-              { type: "public-key", alg: -7 },   // ES256
-              { type: "public-key", alg: -257 }, // RS256
-            ],
-            authenticatorSelection: {
-              residentKey: "required",
-              requireResidentKey: true,
-              userVerification: "preferred",
-            },
-            timeout: 60000,
-            attestation: "none",
-          },
-        });
-
-        const rawPubKey = credential.response.getPublicKey ? credential.response.getPublicKey() : null;
-        let pubKeyBase64 = '';
-        if (rawPubKey) {
-          pubKeyBase64 = bufferToBase64Url(rawPubKey);
-        }
-
-        const setupRes = await fetch('/api/admin/setup-passkey', {
+        const setupRes = await fetch(`${API_BASE}/setup-passkey`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             initToken: token,
-            credentialId: credential.id,
-            publicKeyDer: pubKeyBase64,
-            attestationObject: bufferToBase64Url(credential.response.attestationObject),
-            clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+            name,
+            ...credPayload,
           }),
         });
 
@@ -409,26 +545,85 @@
       }
     };
 
-    // Step 2: Passkey Login
+    // Step 1b: Bind additional Passkey using temporary token
+    document.getElementById('btn-show-bind-view').onclick = () => {
+      forceBindView = true;
+      renderView(currentState);
+    };
+    document.getElementById('btn-back-login').onclick = () => {
+      forceBindView = false;
+      clearQueryBindToken();
+      renderView(currentState);
+    };
+
+    document.getElementById('btn-bind-passkey').onclick = async () => {
+      const bindToken = document.getElementById('bind-token-input').value.trim();
+      const name = document.getElementById('bind-passkey-name').value.trim();
+      if (!bindToken) return alert('请输入临时绑定令牌 (bind_token_...)');
+
+      try {
+        const challengeRes = await fetch(`${API_BASE}/bind-challenge`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bindToken }),
+        });
+        if (!challengeRes.ok) {
+          const err = await challengeRes.json();
+          return alert('临时令牌校验失败: ' + (err.message || '令牌无效或已过期'));
+        }
+        const { challenge, rpId, userId, excludeCredentialIds } = await challengeRes.json();
+        const credPayload = await createPasskeyCredential(challenge, rpId, userId, excludeCredentialIds);
+
+        const bindRes = await fetch(`${API_BASE}/bind-passkey`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            bindToken,
+            name,
+            ...credPayload,
+          }),
+        });
+
+        if (!bindRes.ok) {
+          const err = await bindRes.json();
+          return alert('新密码器绑定失败: ' + (err.message || '未知错误'));
+        }
+
+        forceBindView = false;
+        clearQueryBindToken();
+        document.getElementById('bind-token-input').value = '';
+        document.getElementById('bind-passkey-name').value = '';
+        alert('🎉 新 Passkey 密码器绑定成功！临时令牌已失效。');
+        checkStatus();
+      } catch (err) {
+        console.error(err);
+        alert('Passkey 操作被取消或失败: ' + err.message);
+      }
+    };
+
+    // Step 2: Passkey Login (supports all bound passkeys)
     document.getElementById('btn-login-passkey').onclick = async () => {
       try {
-        const challengeRes = await fetch('/api/admin/login-challenge', { method: 'POST' });
+        const challengeRes = await fetch(`${API_BASE}/login-challenge`, { method: 'POST' });
         if (!challengeRes.ok) {
           return alert('获取登录凭证挑战失败');
         }
-        const { challenge, rpId, credentialId } = await challengeRes.json();
+        const { challenge, rpId, credentialIds, credentialId } = await challengeRes.json();
+        const ids = Array.isArray(credentialIds) && credentialIds.length > 0
+          ? credentialIds
+          : (credentialId ? [credentialId] : []);
 
         const assertion = await navigator.credentials.get({
           publicKey: {
             challenge: base64UrlToBuffer(challenge),
             rpId: rpId,
-            allowCredentials: credentialId ? [{ id: base64UrlToBuffer(credentialId), type: 'public-key' }] : [],
+            allowCredentials: ids.map((id) => ({ id: base64UrlToBuffer(id), type: 'public-key' })),
             userVerification: "preferred",
             timeout: 60000,
           },
         });
 
-        const verifyRes = await fetch('/api/admin/login-verify', {
+        const verifyRes = await fetch(`${API_BASE}/login-verify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -451,19 +646,123 @@
       }
     };
 
+    // Build subdomain URL for a room (e.g., room_A.phenix.my:10001)
+    function buildRoomUrl(roomId) {
+      const portPart = window.location.port ? `:${window.location.port}` : '';
+      const host = window.location.hostname;
+      const parts = host.split('.');
+      let roomHost = `${roomId}.${host}`;
+      if (parts.length >= 3 && ['c', 'www', 'admin', 'qwe', 'api', 'ws', 'signal', 'sig', 'starbase'].includes(parts[0].toLowerCase())) {
+        roomHost = `${roomId}.${parts.slice(1).join('.')}`;
+      }
+      return `${window.location.protocol}//${roomHost}${portPart}/`;
+    }
+
+    let activeBindToken = '';
+
+    function renderBindTokenPanel(token, expiresAt) {
+      const panel = document.getElementById('bind-token-panel');
+      if (!token) {
+        activeBindToken = '';
+        panel.classList.add('hidden');
+        return;
+      }
+      activeBindToken = token;
+      document.getElementById('bind-token-value').textContent = token;
+      document.getElementById('bind-token-expiry').textContent = expiresAt
+        ? `有效期至: ${new Date(expiresAt).toLocaleString()}（单次有效）`
+        : '单次有效';
+      panel.classList.remove('hidden');
+    }
+
+    document.getElementById('btn-gen-bind-token').onclick = async () => {
+      const res = await fetch(`${API_BASE}/passkeys/bind-token`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json();
+        return alert('生成失败: ' + (err.message || '未知错误'));
+      }
+      const data = await res.json();
+      renderBindTokenPanel(data.bindToken, data.expiresAt);
+    };
+
+    document.getElementById('btn-copy-bind-token').onclick = async () => {
+      if (!activeBindToken) return;
+      await navigator.clipboard.writeText(activeBindToken);
+      alert('已复制临时绑定令牌！');
+    };
+
+    document.getElementById('btn-copy-bind-link').onclick = async () => {
+      if (!activeBindToken) return;
+      const link = `${window.location.origin}${ADMIN_PATH}?bind_token=${encodeURIComponent(activeBindToken)}`;
+      await navigator.clipboard.writeText(link);
+      alert('已复制直达绑定链接！可在手机浏览器打开进行多密码器绑定。');
+    };
+
+    document.getElementById('btn-bind-here').onclick = () => {
+      if (!activeBindToken) return;
+      document.getElementById('bind-token-input').value = activeBindToken;
+      forceBindView = true;
+      renderView(currentState);
+    };
+
+    document.getElementById('btn-revoke-bind-token').onclick = async () => {
+      await fetch(`${API_BASE}/passkeys/revoke-token`, { method: 'POST' });
+      renderBindTokenPanel('', null);
+    };
+
+    window.deletePasskey = async (credId) => {
+      if (!confirm('确定要移除此密码器吗？移除后该密码器将无法再用于登录。')) return;
+      const res = await fetch(`${API_BASE}/passkeys/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credentialId: credId }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        return alert('移除失败: ' + (err.message || '未知错误'));
+      }
+      loadDashboardData();
+    };
+
     // Dashboard Data
     async function loadDashboardData() {
       try {
-        const [devRes, roomRes] = await Promise.all([
-          fetch('/api/admin/devices'),
-          fetch('/api/admin/rooms'),
+        const [devRes, roomRes, pkRes] = await Promise.all([
+          fetch(`${API_BASE}/devices`),
+          fetch(`${API_BASE}/rooms`),
+          fetch(`${API_BASE}/passkeys`),
         ]);
         const devices = await devRes.json();
         const rooms = await roomRes.json();
+        const pkData = await pkRes.json();
+        const passkeys = pkData.passkeys || [];
 
         document.getElementById('stat-devices').textContent = devices.length;
         document.getElementById('stat-active').textContent = devices.filter(d => d.status === 'active').length;
         document.getElementById('stat-rooms').textContent = rooms.filter(r => r.hostOnline).length;
+        document.getElementById('stat-passkeys').textContent = passkeys.length;
+
+        renderBindTokenPanel(pkData.bindTokenActive ? pkData.bindToken : '', pkData.bindTokenExpiresAt);
+
+        const ptbody = document.getElementById('passkeys-tbody');
+        if (passkeys.length === 0) {
+          ptbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无密码器</td></tr>`;
+        } else {
+          ptbody.innerHTML = passkeys.map(p => `
+            <tr>
+              <td><strong>${escapeHtml(p.name || 'Passkey')}</strong></td>
+              <td><span class="mono key-preview" title="${escapeHtml(p.credential_id)}">${escapeHtml(p.credential_id)}</span></td>
+              <td>${p.sign_count || 0}</td>
+              <td>${new Date(p.created_at).toLocaleString()}</td>
+              <td>${p.last_used_at ? new Date(p.last_used_at).toLocaleString() : '-'}</td>
+              <td>
+                <button class="btn btn-danger btn-sm" ${passkeys.length <= 1 ? 'disabled style="opacity:0.45;cursor:not-allowed;" title="至少保留一个密码器"' : ''} onclick="deletePasskey('${escapeHtml(p.credential_id)}')">
+                  移除
+                </button>
+              </td>
+            </tr>
+          `).join('');
+        }
 
         // Render devices table
         const tbody = document.getElementById('devices-tbody');
@@ -473,12 +772,12 @@
           tbody.innerHTML = devices.map(d => `
             <tr>
               <td>
-                <span class="mono key-preview" title="点击复制完整公钥" onclick="navigator.clipboard.writeText('${d.device_pubkey}');alert('已复制公钥到剪贴板！');">
-                  ${d.device_pubkey}
+                <span class="mono key-preview" title="点击复制完整公钥" onclick="navigator.clipboard.writeText('${escapeHtml(d.device_pubkey)}');alert('已复制公钥到剪贴板！');">
+                  ${escapeHtml(d.device_pubkey)}
                 </span>
               </td>
-              <td><span class="mono" style="color:var(--primary);">${d.room_id}</span></td>
-              <td>${d.remark || '-'}</td>
+              <td><span class="mono" style="color:var(--primary);">${escapeHtml(d.room_id)}</span></td>
+              <td>${escapeHtml(d.remark || '-')}</td>
               <td>
                 <span class="badge ${d.status === 'active' ? 'badge-success' : 'badge-disabled'}">
                   ${d.status === 'active' ? '活跃 (Active)' : '已禁用'}
@@ -486,10 +785,10 @@
               </td>
               <td>${new Date(d.created_at).toLocaleString()}</td>
               <td>
-                <button class="btn btn-secondary btn-sm" onclick="toggleStatus('${d.device_pubkey}', '${d.status === 'active' ? 'disabled' : 'active'}')">
+                <button class="btn btn-secondary btn-sm" onclick="toggleStatus('${escapeHtml(d.device_pubkey)}', '${d.status === 'active' ? 'disabled' : 'active'}')">
                   ${d.status === 'active' ? '禁用' : '激活'}
                 </button>
-                <button class="btn btn-danger btn-sm" onclick="deleteDevice('${d.device_pubkey}')" style="margin-left:6px;">
+                <button class="btn btn-danger btn-sm" onclick="deleteDevice('${escapeHtml(d.device_pubkey)}')" style="margin-left:6px;">
                   删除
                 </button>
               </td>
@@ -504,7 +803,7 @@
         } else {
           rtbody.innerHTML = rooms.map(r => `
             <tr>
-              <td><span class="mono" style="color:var(--primary);">${r.roomId}</span></td>
+              <td><span class="mono" style="color:var(--primary);">${escapeHtml(r.roomId)}</span></td>
               <td>
                 <span class="badge ${r.hostOnline ? 'badge-online' : 'badge-disabled'}">
                   ${r.hostOnline ? '● 在线' : '○ 离线'}
@@ -512,7 +811,7 @@
               </td>
               <td>${r.clientCount}</td>
               <td>
-                <a href="/${r.roomId}" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">
+                <a href="${escapeHtml(buildRoomUrl(r.roomId))}" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">
                   进入房间网页 ↗
                 </a>
               </td>
@@ -525,7 +824,7 @@
     }
 
     window.toggleStatus = async (pubkey, newStatus) => {
-      await fetch('/api/admin/devices/status', {
+      await fetch(`${API_BASE}/devices/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device_pubkey: pubkey, status: newStatus }),
@@ -535,7 +834,7 @@
 
     window.deleteDevice = async (pubkey) => {
       if (!confirm('确定要删除该设备绑定吗？该设备将无法接入房间。')) return;
-      await fetch('/api/admin/devices/delete', {
+      await fetch(`${API_BASE}/devices/delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device_pubkey: pubkey }),
@@ -560,7 +859,7 @@
 
       if (!pubkey || !room) return alert('设备公钥和目标房间 ID 均为必填项！');
 
-      const res = await fetch('/api/admin/devices', {
+      const res = await fetch(`${API_BASE}/devices`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

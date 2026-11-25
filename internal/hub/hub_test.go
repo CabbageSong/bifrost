@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -59,27 +60,66 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 
 	// 3. Setup Passkey
 	adminKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	adminPubPEM, _ := auth.EncodeECPublicKeyPEM(&adminKey.PublicKey)
-	der, _ := base64.RawURLEncoding.DecodeString("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...")
-	_ = der
+	adminPubDER, _ := x509.MarshalPKIXPublicKey(&adminKey.PublicKey)
 
-	passkeyReqBody, _ := json.Marshal(map[string]string{
-		"initToken":    initToken,
-		"credentialId": "cred-test-123",
-		"publicKeyDer": base64.RawURLEncoding.EncodeToString(elliptic.Marshal(adminKey.Curve, adminKey.X, adminKey.Y)),
-	})
-	// Or using PEM
-	setupPasskeyReq := httptest.NewRequest(http.MethodPost, "/api/admin/setup-passkey", strings.NewReader(fmt.Sprintf(`{"initToken":"%s","credentialId":"cred-test-123","publicKeyDer":"%s"}`,
+	setupPasskeyReq := httptest.NewRequest(http.MethodPost, "/api/admin/setup-passkey", strings.NewReader(fmt.Sprintf(`{"initToken":"%s","name":"Primary","credentialId":"cred-test-123","publicKeyDer":"%s"}`,
 		initToken,
-		base64.RawURLEncoding.EncodeToString([]byte(adminPubPEM)),
+		base64.RawURLEncoding.EncodeToString(adminPubDER),
 	)))
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, setupPasskeyReq)
-	// We check if setup succeeded
-	_ = passkeyReqBody
 	if w.Code != http.StatusOK {
-		// Let's directly invoke store to test downstream if Der format parser expects SubjectPublicKeyInfo DER
-		_ = h.store.SetupAdminPasskey(initToken, "cred-test-123", adminPubPEM)
+		t.Fatalf("setup-passkey failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Capture session cookie
+	cookies := w.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected admin session cookie after setup-passkey")
+	}
+	adminCookie := cookies[0]
+
+	// 3b. Generate temporary bind token and add a second Passkey
+	bindTokReq := httptest.NewRequest(http.MethodPost, "/api/admin/passkeys/bind-token", nil)
+	bindTokReq.AddCookie(adminCookie)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, bindTokReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bind-token generation failed: %d %s", w.Code, w.Body.String())
+	}
+	var bindTokResp struct {
+		BindToken string `json:"bindToken"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &bindTokResp)
+	if bindTokResp.BindToken == "" {
+		t.Fatal("expected non-empty bindToken")
+	}
+
+	adminKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	adminPubDER2, _ := x509.MarshalPKIXPublicKey(&adminKey2.PublicKey)
+	bindReq := httptest.NewRequest(http.MethodPost, "/api/admin/bind-passkey", strings.NewReader(fmt.Sprintf(`{"bindToken":"%s","name":"Phone","credentialId":"cred-test-456","publicKeyDer":"%s"}`,
+		bindTokResp.BindToken,
+		base64.RawURLEncoding.EncodeToString(adminPubDER2),
+	)))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, bindReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bind-passkey failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Verify login-challenge returns both credentialIds
+	loginChReq := httptest.NewRequest(http.MethodPost, "/api/admin/login-challenge", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, loginChReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login-challenge failed: %d %s", w.Code, w.Body.String())
+	}
+	var loginChResp struct {
+		CredentialIDs []string `json:"credentialIds"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &loginChResp)
+	if len(loginChResp.CredentialIDs) != 2 {
+		t.Fatalf("expected 2 credentialIds, got %v", loginChResp.CredentialIDs)
 	}
 
 	// 4. Register a device directly via store
