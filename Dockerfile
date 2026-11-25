@@ -14,9 +14,6 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -ldflags="-s -w" -
 # Final stage: minimal scratch runtime
 FROM scratch
 
-# Copy CA root certificates from builder
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-
 # Copy statically linked binary
 COPY --from=builder /out/starbase /starbase
 
