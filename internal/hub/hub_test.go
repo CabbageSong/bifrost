@@ -29,9 +29,30 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 
 	h := NewHub("", tmpDir, tmpDir)
 
-	// 1. Check status (initially uninitialized)
-	req := httptest.NewRequest(http.MethodGet, "/api/admin/status", nil)
+	// 0. Old /admin endpoints should return 404
+	oldAdminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	w := httptest.NewRecorder()
+	h.ServeHTTP(w, oldAdminReq)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected /admin to return 404, got %d", w.Code)
+	}
+	oldApiReq := httptest.NewRequest(http.MethodGet, "/api/admin/status", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, oldApiReq)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected /api/admin/status to return 404, got %d", w.Code)
+	}
+
+	// 1. Check status (initially uninitialized) on /qwe and /api/qwe/status
+	qweUIReq := httptest.NewRequest(http.MethodGet, "/qwe", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, qweUIReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /qwe code: %d", w.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/qwe/status", nil)
+	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status code: %d", w.Code)
@@ -51,7 +72,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 	}
 
 	// 2. Setup challenge with InitToken
-	setupChReq := httptest.NewRequest(http.MethodPost, "/api/admin/setup-challenge", strings.NewReader(fmt.Sprintf(`{"initToken":"%s"}`, initToken)))
+	setupChReq := httptest.NewRequest(http.MethodPost, "/api/qwe/setup-challenge", strings.NewReader(fmt.Sprintf(`{"initToken":"%s"}`, initToken)))
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, setupChReq)
 	if w.Code != http.StatusOK {
@@ -62,7 +83,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 	adminKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	adminPubDER, _ := x509.MarshalPKIXPublicKey(&adminKey.PublicKey)
 
-	setupPasskeyReq := httptest.NewRequest(http.MethodPost, "/api/admin/setup-passkey", strings.NewReader(fmt.Sprintf(`{"initToken":"%s","name":"Primary","credentialId":"cred-test-123","publicKeyDer":"%s"}`,
+	setupPasskeyReq := httptest.NewRequest(http.MethodPost, "/api/qwe/setup-passkey", strings.NewReader(fmt.Sprintf(`{"initToken":"%s","name":"Primary","credentialId":"cred-test-123","publicKeyDer":"%s"}`,
 		initToken,
 		base64.RawURLEncoding.EncodeToString(adminPubDER),
 	)))
@@ -80,7 +101,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 	adminCookie := cookies[0]
 
 	// 3b. Generate temporary bind token and add a second Passkey
-	bindTokReq := httptest.NewRequest(http.MethodPost, "/api/admin/passkeys/bind-token", nil)
+	bindTokReq := httptest.NewRequest(http.MethodPost, "/api/qwe/passkeys/bind-token", nil)
 	bindTokReq.AddCookie(adminCookie)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, bindTokReq)
@@ -97,7 +118,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 
 	adminKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	adminPubDER2, _ := x509.MarshalPKIXPublicKey(&adminKey2.PublicKey)
-	bindReq := httptest.NewRequest(http.MethodPost, "/api/admin/bind-passkey", strings.NewReader(fmt.Sprintf(`{"bindToken":"%s","name":"Phone","credentialId":"cred-test-456","publicKeyDer":"%s"}`,
+	bindReq := httptest.NewRequest(http.MethodPost, "/api/qwe/bind-passkey", strings.NewReader(fmt.Sprintf(`{"bindToken":"%s","name":"Phone","credentialId":"cred-test-456","publicKeyDer":"%s"}`,
 		bindTokResp.BindToken,
 		base64.RawURLEncoding.EncodeToString(adminPubDER2),
 	)))
@@ -108,7 +129,7 @@ func TestHubAdminAndDeviceAuth(t *testing.T) {
 	}
 
 	// Verify login-challenge returns both credentialIds
-	loginChReq := httptest.NewRequest(http.MethodPost, "/api/admin/login-challenge", nil)
+	loginChReq := httptest.NewRequest(http.MethodPost, "/api/qwe/login-challenge", nil)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, loginChReq)
 	if w.Code != http.StatusOK {

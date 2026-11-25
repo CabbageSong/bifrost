@@ -77,6 +77,7 @@ type Hub struct {
 	staticDir   string
 	cacheDir    string
 	dataDir     string
+	adminPath   string
 	store       *store.Store
 	sessions    *auth.SessionManager
 	pendingReqs sync.Map // map[string]chan *StaticAssetResponse
@@ -98,6 +99,7 @@ func NewHub(staticDir, cacheDir, dataDir string) *Hub {
 		staticDir: staticDir,
 		cacheDir:  cacheDir,
 		dataDir:   dataDir,
+		adminPath: "/qwe",
 		store:     st,
 		sessions:  auth.NewSessionManager(),
 	}
@@ -105,6 +107,29 @@ func NewHub(staticDir, cacheDir, dataDir string) *Hub {
 		_ = os.MkdirAll(cacheDir, 0755)
 	}
 	return h
+}
+
+// SetAdminPath overrides the hidden admin UI route path (default "/qwe").
+func (h *Hub) SetAdminPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return
+	}
+	h.adminPath = p
+}
+
+func (h *Hub) adminRoutePath() string {
+	if h.adminPath == "" {
+		return "/qwe"
+	}
+	return h.adminPath
 }
 
 func ensureBaseHref(html []byte) []byte {
@@ -366,7 +391,7 @@ func (h *Hub) handleSignal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Client or unauthenticated signaling
-	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" || roomID == "admin" {
+	if !validRoomRe.MatchString(roomID) || roomID == "plugins" || roomID == "assets" || roomID == "static" || roomID == "admin" || roomID == "qwe" || "/"+roomID == h.adminRoutePath() {
 		http.Error(w, "Invalid room ID (1-64 alphanumeric, _, -; reserved keywords excluded)", http.StatusBadRequest)
 		return
 	}
@@ -702,8 +727,10 @@ func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Clean(r.URL.Path)
 
-	// Admin Console and Admin API endpoints
-	if cleanPath == "/admin" || strings.HasPrefix(cleanPath, "/admin/") || strings.HasPrefix(cleanPath, "/api/admin/") || cleanPath == "/api/admin" {
+	// Admin Console and Admin API endpoints (default /qwe and /api/qwe/*)
+	adminPath := h.adminRoutePath()
+	apiAdminPrefix := "/api" + adminPath
+	if cleanPath == adminPath || strings.HasPrefix(cleanPath, adminPath+"/") || cleanPath == apiAdminPrefix || strings.HasPrefix(cleanPath, apiAdminPrefix+"/") {
 		h.handleAdminRoute(w, r)
 		return
 	}
@@ -751,8 +778,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		strings.Contains(rawURI, "??") ||
 		filepath.Ext(cleanPath) != ""
 
-	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/（排除静态资源路径）
-	if !isStaticAsset && validRoomRe.MatchString(firstSeg) && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
+	// 房间主入口路由匹配：访问 https://domain/{roomID} 或 /{roomID}/（排除静态资源路径与保留路径）
+	if !isStaticAsset && validRoomRe.MatchString(firstSeg) && firstSeg != "admin" && firstSeg != "qwe" && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "")) {
 		rm := h.getRoom(firstSeg)
 		var htmlBytes []byte
 		var hostOnline bool

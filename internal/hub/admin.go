@@ -99,9 +99,11 @@ func extractPasskeyPublicKey(publicKeyDER, attestationObject string) (string, er
 
 func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	cleanPath := strings.TrimSuffix(r.URL.Path, "/")
+	adminPath := h.adminRoutePath()
+	apiPrefix := "/api" + adminPath
 
 	// Serve HTML UI
-	if cleanPath == "/admin" {
+	if cleanPath == adminPath {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -109,8 +111,14 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !strings.HasPrefix(cleanPath, apiPrefix+"/") && cleanPath != apiPrefix {
+		http.NotFound(w, r)
+		return
+	}
+	subPath := strings.TrimPrefix(cleanPath, apiPrefix)
+
 	// API Status
-	if cleanPath == "/api/admin/status" {
+	if subPath == "/status" {
 		admin := h.store.GetAdminAuth()
 		authed := h.sessions.IsValidSession(h.getAdminSession(r))
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -122,7 +130,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. Setup challenge (initial root passkey)
-	if cleanPath == "/api/admin/setup-challenge" && r.Method == http.MethodPost {
+	if subPath == "/setup-challenge" && r.Method == http.MethodPost {
 		var req struct {
 			InitToken string `json:"initToken"`
 		}
@@ -146,7 +154,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Setup initial Passkey
-	if cleanPath == "/api/admin/setup-passkey" && r.Method == http.MethodPost {
+	if subPath == "/setup-passkey" && r.Method == http.MethodPost {
 		var req struct {
 			InitToken         string `json:"initToken"`
 			Name              string `json:"name"`
@@ -184,7 +192,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2b. Bind challenge (temporary token for adding extra Passkey to root)
-	if cleanPath == "/api/admin/bind-challenge" && r.Method == http.MethodPost {
+	if subPath == "/bind-challenge" && r.Method == http.MethodPost {
 		var req struct {
 			BindToken string `json:"bindToken"`
 		}
@@ -215,7 +223,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2c. Bind additional Passkey using temporary token
-	if cleanPath == "/api/admin/bind-passkey" && r.Method == http.MethodPost {
+	if subPath == "/bind-passkey" && r.Method == http.MethodPost {
 		var req struct {
 			BindToken         string `json:"bindToken"`
 			Name              string `json:"name"`
@@ -257,7 +265,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Login challenge (supports any bound passkey credential)
-	if cleanPath == "/api/admin/login-challenge" && r.Method == http.MethodPost {
+	if subPath == "/login-challenge" && r.Method == http.MethodPost {
 		admin := h.store.GetAdminAuth()
 		if !admin.Initialized || len(admin.Credentials) == 0 {
 			writeError(w, http.StatusBadRequest, "Platform not yet initialized")
@@ -279,7 +287,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Login verify
-	if cleanPath == "/api/admin/login-verify" && r.Method == http.MethodPost {
+	if subPath == "/login-verify" && r.Method == http.MethodPost {
 		var req struct {
 			CredentialID      string `json:"credentialId"`
 			AuthenticatorData string `json:"authenticatorData"`
@@ -331,7 +339,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Logout
-	if cleanPath == "/api/admin/logout" && r.Method == http.MethodPost {
+	if subPath == "/logout" && r.Method == http.MethodPost {
 		tok := h.getAdminSession(r)
 		h.sessions.DestroySession(tok)
 		h.clearAdminSession(w)
@@ -345,7 +353,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5a. List Passkeys & active temporary bind token state
-	if cleanPath == "/api/admin/passkeys" && r.Method == http.MethodGet {
+	if subPath == "/passkeys" && r.Method == http.MethodGet {
 		admin := h.store.GetAdminAuth()
 		type passkeyItem struct {
 			CredentialID string     `json:"credential_id"`
@@ -384,7 +392,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5b. Generate temporary bind token for adding a new Passkey
-	if cleanPath == "/api/admin/passkeys/bind-token" && r.Method == http.MethodPost {
+	if subPath == "/passkeys/bind-token" && r.Method == http.MethodPost {
 		tok, exp, err := h.store.GenerateBindToken(bindTokenTTL)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -398,7 +406,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5c. Revoke active temporary bind token
-	if cleanPath == "/api/admin/passkeys/revoke-token" && r.Method == http.MethodPost {
+	if subPath == "/passkeys/revoke-token" && r.Method == http.MethodPost {
 		if err := h.store.RevokeBindToken(); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -408,7 +416,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5d. Delete a specific Passkey (cannot delete the last remaining one)
-	if cleanPath == "/api/admin/passkeys/delete" && r.Method == http.MethodPost {
+	if subPath == "/passkeys/delete" && r.Method == http.MethodPost {
 		var req struct {
 			CredentialID string `json:"credentialId"`
 		}
@@ -429,14 +437,14 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Devices List
-	if cleanPath == "/api/admin/devices" && r.Method == http.MethodGet {
+	if subPath == "/devices" && r.Method == http.MethodGet {
 		devices := h.store.ListDevices()
 		writeJSON(w, http.StatusOK, devices)
 		return
 	}
 
 	// 7. Add / Update Device
-	if cleanPath == "/api/admin/devices" && r.Method == http.MethodPost {
+	if subPath == "/devices" && r.Method == http.MethodPost {
 		var dev store.Device
 		if err := json.NewDecoder(r.Body).Decode(&dev); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid device payload")
@@ -466,7 +474,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 8. Device status toggle
-	if cleanPath == "/api/admin/devices/status" && r.Method == http.MethodPost {
+	if subPath == "/devices/status" && r.Method == http.MethodPost {
 		var req struct {
 			PublicKey string `json:"device_pubkey"`
 			Status    string `json:"status"`
@@ -488,7 +496,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 9. Delete Device
-	if cleanPath == "/api/admin/devices/delete" && r.Method == http.MethodPost {
+	if subPath == "/devices/delete" && r.Method == http.MethodPost {
 		var req struct {
 			PublicKey string `json:"device_pubkey"`
 		}
@@ -505,7 +513,7 @@ func (h *Hub) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 10. Live Rooms status
-	if cleanPath == "/api/admin/rooms" && r.Method == http.MethodGet {
+	if subPath == "/rooms" && r.Method == http.MethodGet {
 		h.mu.RLock()
 		defer h.mu.RUnlock()
 

@@ -155,7 +155,7 @@ func printInitBanner(token string) {
 	log.Printf("\n" +
 		"================================================================================\n" +
 		" [STARBASE-INIT] Initial Admin Token Generated!\n" +
-		" Open Web Admin Panel at /admin and enter this token to configure Passkey:\n" +
+		" Open Web Admin Panel at /qwe and enter this token to configure Passkey:\n" +
 		"\n" +
 		"   INIT_TOKEN: %s\n" +
 		"\n" +
