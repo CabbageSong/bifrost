@@ -326,6 +326,9 @@ func (h *Hub) loadAssetFromDisk(roomID, requestURI string, rm *Room) *CachedAsse
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return nil
 	}
+	if !isCacheableAsset(meta.Cache) {
+		return nil
+	}
 	asset := &CachedAsset{
 		Status:      meta.Status,
 		ContentType: meta.ContentType,
@@ -405,10 +408,7 @@ func (h *Hub) fetchPublicAssetFromHost(rm *Room, requestURI string) (*CachedAsse
 				Cache:       res.Cache,
 				Body:        rawBytes,
 			}
-			if res.Status == http.StatusOK {
-				if asset.Cache == "" || strings.Contains(asset.Cache, "no-cache") {
-					asset.Cache = "public, max-age=31536000, immutable"
-				}
+			if res.Status == http.StatusOK && isCacheableAsset(asset.Cache) {
 				rm.assetCache.Store(requestURI, asset)
 				h.saveAssetToDisk(rm.ID, requestURI, asset)
 			}
@@ -417,6 +417,36 @@ func (h *Hub) fetchPublicAssetFromHost(rm *Room, requestURI string) (*CachedAsse
 			return nil, fmt.Errorf("timeout fetching %s from host of room %s", requestURI, rm.ID)
 		}
 	})
+}
+
+// isCacheableAsset reports whether an asset response permits long-lived shared caching.
+// Mutable or unvalidated responses (no-cache, no-store, must-revalidate, private, max-age=0,
+// or missing Cache-Control) are never rewritten to immutable or persisted in RAM/disk.
+func isCacheableAsset(cacheControl string) bool {
+	cc := strings.ToLower(strings.TrimSpace(cacheControl))
+	if cc == "" {
+		return false
+	}
+	if strings.Contains(cc, "no-store") ||
+		strings.Contains(cc, "no-cache") ||
+		strings.Contains(cc, "must-revalidate") ||
+		strings.Contains(cc, "private") {
+		return false
+	}
+	if strings.Contains(cc, "immutable") {
+		return true
+	}
+	for _, part := range strings.Split(cc, ",") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "max-age=") {
+			var maxAge int
+			if _, err := fmt.Sscanf(strings.TrimPrefix(part, "max-age="), "%d", &maxAge); err == nil && maxAge > 0 {
+				return true
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func (h *Hub) prewarmAssetsFromHTML(roomID string, hostWs *ws.Conn, htmlContent string) {
