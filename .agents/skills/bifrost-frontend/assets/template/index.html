@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <!-- Keep the head tag above attribute-free: Bifrost injects window.__BIFROST_ROOM__ right after it. -->
+  <!-- Keep the base tag below byte-exact: relative under any subpath, Bifrost rewrites it to the root. -->
+  <base href="./">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bifrost App</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Optional per-deployment overrides (standalone deploys). Must be served with Cache-Control: no-store. -->
+  <script src="./config.js"></script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Bifrost App</h1>
+    <span id="status" class="pill">…</span>
+  </header>
+
+  <form id="token-form" hidden>
+    <label>Room token <input id="token-input" type="password" autocomplete="current-password" required /></label>
+    <button type="submit">Connect</button>
+  </form>
+
+  <main>
+    <section>
+      <button id="hello-btn" type="button">GET /api/hello</button>
+      <form id="echo-form">
+        <input id="echo-input" placeholder="text to echo" />
+        <button type="submit">POST /api/echo</button>
+      </form>
+    </section>
+    <pre id="output"></pre>
+  </main>
+</body>
+</html>
