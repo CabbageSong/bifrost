@@ -207,13 +207,13 @@ func TestSubdomainRoomRouting(t *testing.T) {
 	})
 
 	// 1. Subdomain root entry (mixed case and lowercased DNS hostname)
-	for _, host := range []string{"room_A.phenix.my:10001", "room_a.phenix.my:10001", "room_a.localhost:8080"} {
+	for _, host := range []string{"room_A.example.com:10001", "room_a.example.com:10001", "room_a.localhost:8080"} {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Host = host
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "room_A_shell") || !strings.Contains(w.Body.String(), `window.__STARBASE_ROOM__="room_A"`) {
-			t.Fatalf("Host %s expected room_A shell with __STARBASE_ROOM__, got %d %s", host, w.Code, w.Body.String())
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "room_A_shell") || !strings.Contains(w.Body.String(), `window.__BIFROST_ROOM__="room_A"`) {
+			t.Fatalf("Host %s expected room_A shell with __BIFROST_ROOM__, got %d %s", host, w.Code, w.Body.String())
 		}
 
 		assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
@@ -227,7 +227,7 @@ func TestSubdomainRoomRouting(t *testing.T) {
 
 	// 2. Old URI-based room entry must NOT enter the room
 	uriReq := httptest.NewRequest(http.MethodGet, "/room_A", nil)
-	uriReq.Host = "c.phenix.my:10001"
+	uriReq.Host = "c.example.com:10001"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, uriReq)
 	if w.Code != http.StatusNotFound {
@@ -236,7 +236,7 @@ func TestSubdomainRoomRouting(t *testing.T) {
 
 	// 3. Admin panel accessible on gateway host /qwe, blocked on room subdomain
 	qweGateway := httptest.NewRequest(http.MethodGet, "/qwe", nil)
-	qweGateway.Host = "c.phenix.my:10001"
+	qweGateway.Host = "c.example.com:10001"
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, qweGateway)
 	if w.Code != http.StatusOK {
@@ -244,7 +244,7 @@ func TestSubdomainRoomRouting(t *testing.T) {
 	}
 
 	qweSub := httptest.NewRequest(http.MethodGet, "/qwe", nil)
-	qweSub.Host = "room_A.phenix.my:10001"
+	qweSub.Host = "room_A.example.com:10001"
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, qweSub)
 	if w.Code != http.StatusNotFound {

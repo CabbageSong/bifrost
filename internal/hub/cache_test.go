@@ -247,7 +247,7 @@ func TestAssetCachingRespectsCacheControl(t *testing.T) {
 	// 1. Fetch unhashed no-cache plugin script twice: must hit host both times & keep Cache-Control: no-cache.
 	for i := 1; i <= 2; i++ {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/plugins/@dsh-plugin/webrtc-p2p/client.js", nil)
-		req.Host = "room_cache_test.phenix.my"
+		req.Host = "room_cache_test.example.com"
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("GET no-cache #%d failed: %v", i, err)
@@ -269,7 +269,7 @@ func TestAssetCachingRespectsCacheControl(t *testing.T) {
 	// 2. Fetch immutable hashed script twice: must hit host only once, serving second from cache.
 	for i := 1; i <= 2; i++ {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/plugins/bundle.js?rev=abc", nil)
-		req.Host = "room_cache_test.phenix.my"
+		req.Host = "room_cache_test.example.com"
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("GET immutable #%d failed: %v", i, err)

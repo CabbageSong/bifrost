@@ -133,7 +133,7 @@ func (h *Hub) adminRoutePath() string {
 	return h.adminPath
 }
 
-// SetBaseDomain configures an optional base domain (e.g. "phenix.my") for subdomain room extraction.
+// SetBaseDomain configures an optional base domain (e.g. "example.com") for subdomain room extraction.
 func (h *Hub) SetBaseDomain(domain string) {
 	d := strings.ToLower(strings.TrimSpace(domain))
 	d = strings.TrimPrefix(d, "*.")
@@ -182,7 +182,7 @@ func (h *Hub) hasRoomOrDevice(id string) bool {
 	return false
 }
 
-// extractRoomFromHost parses a room ID from subdomain hosts (e.g. "room_A.phenix.my:10001" -> "room_a").
+// extractRoomFromHost parses a room ID from subdomain hosts (e.g. "room_A.example.com:10001" -> "room_a").
 func (h *Hub) extractRoomFromHost(host string) string {
 	hostname := stripHostPort(host)
 	if hostname == "" || hostname == "localhost" || net.ParseIP(hostname) != nil {
@@ -235,7 +235,7 @@ func ensureBaseHref(html []byte) []byte {
 
 func injectRoomContext(html []byte, roomID string) []byte {
 	roomJSON, _ := json.Marshal(roomID)
-	tag := []byte(fmt.Sprintf(`<script>window.__STARBASE_ROOM__=%s;</script>`, roomJSON))
+	tag := []byte(fmt.Sprintf(`<script>window.__BIFROST_ROOM__=%s;</script>`, roomJSON))
 	if bytes.Contains(html, []byte(`<head>`)) {
 		return bytes.Replace(html, []byte(`<head>`), append([]byte(`<head>`), tag...), 1)
 	}
@@ -829,12 +829,12 @@ func (h *Hub) serveClient(roomID string, conn *ws.Conn) {
 	}
 }
 
-// resolveRoom determines which room an incoming asset request belongs to via subdomain (e.g. room_A.phenix.my:10001)
+// resolveRoom determines which room an incoming asset request belongs to via subdomain (e.g. room_A.example.com:10001)
 // or explicit ?room= query parameter. URI path-based room routing is intentionally disabled.
 func (h *Hub) resolveRoom(r *http.Request) (*Room, string) {
 	rawURI := r.URL.RequestURI()
 
-	// 1. Subdomain routing: e.g. room_A.phenix.my:10001
+	// 1. Subdomain routing: e.g. room_A.example.com:10001
 	if sub := h.extractRoomFromHost(r.Host); sub != "" {
 		if rm := h.resolveRoomByID(sub); rm != nil {
 			return rm, rawURI
@@ -886,7 +886,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Room entry page on subdomain root: e.g. https://room_A.phenix.my:10001/
+	// Room entry page on subdomain root: e.g. https://room_A.example.com:10001/
 	if cleanPath == "/" {
 		if roomSub != "" {
 			rm := h.resolveRoomByID(roomSub)

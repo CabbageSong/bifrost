@@ -27,7 +27,7 @@ func main() {
 	cacheDir := flag.String("cache-dir", envOrDefault([]string{"BIFROST_CACHE_DIR"}, "/tmp/bifrost_cache"), "Directory to persist immutable static assets across restarts")
 	dataDir := flag.String("data-dir", envOrDefault([]string{"BIFROST_DATA_DIR"}, "/tmp/bifrost_data"), "Directory to persist admin credentials and device registry")
 	adminPath := flag.String("admin-path", envOrDefault([]string{"BIFROST_ADMIN_PATH"}, "/qwe"), "Admin web panel URI path (default /qwe)")
-	baseDomain := flag.String("base-domain", envOrDefault([]string{"BIFROST_BASE_DOMAIN"}, ""), "Optional base domain for subdomain room routing (e.g. phenix.my)")
+	baseDomain := flag.String("base-domain", envOrDefault([]string{"BIFROST_BASE_DOMAIN"}, ""), "Optional base domain for subdomain room routing (e.g. example.com)")
 	tlsCert := flag.String("tls-cert", envOrDefault([]string{"BIFROST_TLS_CERT"}, ""), "Path to TLS PEM certificate chain (fullchain.pem) for HTTPS + WSS")
 	tlsKey := flag.String("tls-key", envOrDefault([]string{"BIFROST_TLS_KEY"}, ""), "Path to TLS PEM private key (privkey.pem) for HTTPS + WSS")
 	flag.Parse()
