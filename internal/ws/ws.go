@@ -289,10 +289,13 @@ func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
 			return false, 0, nil, err
 		}
+		if (ext[0] & 0x80) != 0 {
+			return false, 0, nil, fmt.Errorf("%w: most significant bit of 64-bit length must be 0", ErrProtocol)
+		}
 		length = binary.BigEndian.Uint64(ext[:])
 	}
 
-	if int64(length) > c.maxMessageBytes {
+	if c.maxMessageBytes <= 0 || length > uint64(c.maxMessageBytes) {
 		return false, 0, nil, ErrMessageTooLarge
 	}
 
@@ -303,9 +306,20 @@ func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 		}
 	}
 
-	payload = make([]byte, length)
-	if _, err = io.ReadFull(c.br, payload); err != nil {
-		return false, 0, nil, err
+	const maxPrealloc = 4096
+	if length <= maxPrealloc {
+		payload = make([]byte, length)
+		if _, err = io.ReadFull(c.br, payload); err != nil {
+			return false, 0, nil, err
+		}
+	} else {
+		payload, err = io.ReadAll(io.LimitReader(c.br, int64(length)))
+		if err != nil {
+			return false, 0, nil, err
+		}
+		if uint64(len(payload)) < length {
+			return false, 0, nil, io.ErrUnexpectedEOF
+		}
 	}
 
 	if masked {

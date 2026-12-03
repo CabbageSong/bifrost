@@ -1,7 +1,11 @@
 package ws
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,4 +52,98 @@ func TestWebSocketRoundTrip(t *testing.T) {
 	if out["echo"] != largeMsg {
 		t.Fatalf("echo mismatch: got len %d, want len %d", len(out["echo"]), len(largeMsg))
 	}
+}
+
+func TestReadFrameRejects64BitOverflowAndOversizedFrames(t *testing.T) {
+	t.Run("msb_set_overflow_does_not_panic", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		serverConn := &Conn{
+			netConn:         c1,
+			br:              bufio.NewReader(c1),
+			bw:              bufio.NewWriter(c1),
+			isClient:        false,
+			maxMessageBytes: DefaultMaxMessageBytes,
+		}
+
+		go func() {
+			var frame [10]byte
+			frame[0] = 0x80 | OpText
+			frame[1] = 0x80 | 127 // masked + 64-bit length
+			binary.BigEndian.PutUint64(frame[2:10], 0x8000000000000000)
+			_, _ = c2.Write(frame[:])
+		}()
+
+		_, _, err := serverConn.ReadMessage()
+		if !errors.Is(err, ErrProtocol) {
+			t.Fatalf("expected ErrProtocol for MSB-set 64-bit length, got %v", err)
+		}
+	})
+
+	t.Run("huge_positive_64bit_length_rejected_before_alloc", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		serverConn := &Conn{
+			netConn:         c1,
+			br:              bufio.NewReader(c1),
+			bw:              bufio.NewWriter(c1),
+			isClient:        false,
+			maxMessageBytes: DefaultMaxMessageBytes,
+		}
+
+		go func() {
+			var frame [10]byte
+			frame[0] = 0x80 | OpText
+			frame[1] = 0x80 | 127
+			binary.BigEndian.PutUint64(frame[2:10], 0x7FFFFFFFFFFFFFFF)
+			_, _ = c2.Write(frame[:])
+		}()
+
+		_, _, err := serverConn.ReadMessage()
+		if !errors.Is(err, ErrMessageTooLarge) {
+			t.Fatalf("expected ErrMessageTooLarge, got %v", err)
+		}
+	})
+
+	t.Run("large_chunked_payload_roundtrip", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := Upgrade(w, r)
+			if err != nil {
+				t.Errorf("Upgrade failed: %v", err)
+				return
+			}
+			defer conn.Close()
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				t.Errorf("ReadMessage failed: %v", err)
+				return
+			}
+			_ = conn.WriteText(data)
+		}))
+		defer srv.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		conn, err := Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			t.Fatalf("Dial failed: %v", err)
+		}
+		defer conn.Close()
+
+		// > 4096 bytes exercises the streaming read path.
+		payload := strings.Repeat("A", 16384)
+		if err := conn.WriteText([]byte(payload)); err != nil {
+			t.Fatalf("WriteText failed: %v", err)
+		}
+		_, got, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("ReadMessage failed: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("payload mismatch: len=%d, want %d", len(got), len(payload))
+		}
+	})
 }
