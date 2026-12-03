@@ -252,3 +252,121 @@ func TestRFC6455FramingValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestDialHonorsContextCancelDuringStalledHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	defer func() {
+		select {
+		case c := <-accepted:
+			_ = c.Close()
+		default:
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = Dial(ctx, "ws://"+ln.Addr().String()+"/stalled", nil)
+	if err == nil {
+		t.Fatal("expected Dial error on stalled handshake")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Dial took too long (%s) instead of honoring ctx deadline", elapsed)
+	}
+}
+
+func TestFragmentedMessageInterleavedWithPingAndFragmentCap(t *testing.T) {
+	t.Run("fragmented_with_ping_reassembles_cleanly", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		// c1 acts as client (expects unmasked server frames, replies masked Pong).
+		clientConn := &Conn{
+			netConn:         c1,
+			br:              bufio.NewReader(c1),
+			bw:              bufio.NewWriter(c1),
+			isClient:        true,
+			maxMessageBytes: DefaultMaxMessageBytes,
+		}
+
+		pongCh := make(chan []byte, 1)
+		go func() {
+			// Frame 1: FIN=0, OpText, "hel"
+			_, _ = c2.Write([]byte{OpText, 3, 'h', 'e', 'l'})
+			// Interleaved Ping: FIN=1, OpPing, "p!"
+			_, _ = c2.Write([]byte{0x80 | OpPing, 2, 'p', '!'})
+			// Read back masked Pong from clientConn so pipe doesn't block.
+			serverView := &Conn{
+				netConn:         c2,
+				br:              bufio.NewReader(c2),
+				bw:              bufio.NewWriter(c2),
+				isClient:        false,
+				maxMessageBytes: DefaultMaxMessageBytes,
+			}
+			_, op, pongPayload, err := serverView.readFrame()
+			if err == nil && op == OpPong {
+				pongCh <- pongPayload
+			}
+			// Frame 2: FIN=1, OpContinuation, "lo"
+			_, _ = c2.Write([]byte{0x80 | OpContinuation, 2, 'l', 'o'})
+		}()
+
+		op, got, err := clientConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("ReadMessage failed: %v", err)
+		}
+		if op != OpText || string(got) != "hello" {
+			t.Fatalf("got (op=%d, %q), want (OpText, \"hello\")", op, string(got))
+		}
+		select {
+		case p := <-pongCh:
+			if string(p) != "p!" {
+				t.Fatalf("unexpected pong payload %q", string(p))
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("did not receive expected Pong frame")
+		}
+	})
+
+	t.Run("excessive_empty_fragments_rejected", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		clientConn := &Conn{
+			netConn:         c1,
+			br:              bufio.NewReader(c1),
+			bw:              bufio.NewWriter(c1),
+			isClient:        true,
+			maxMessageBytes: DefaultMaxMessageBytes,
+		}
+
+		go func() {
+			_, _ = c2.Write([]byte{OpText, 0})
+			for i := 0; i < MaxMessageFragments+2; i++ {
+				if _, err := c2.Write([]byte{OpContinuation, 0}); err != nil {
+					return
+				}
+			}
+		}()
+
+		_, _, err := clientConn.ReadMessage()
+		if !errors.Is(err, ErrProtocol) {
+			t.Fatalf("expected ErrProtocol on excessive fragments, got %v", err)
+		}
+	})
+}

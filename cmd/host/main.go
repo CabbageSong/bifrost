@@ -74,6 +74,7 @@ type hostLoopConfig struct {
 	bundleSHA      string
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
+	readTimeout    time.Duration
 	logger         *log.Logger
 	onRegistered   func(roomID string)
 }
@@ -132,6 +133,9 @@ func runHostLoop(ctx context.Context, cfg hostLoopConfig) error {
 	if cfg.maxBackoff < cfg.initialBackoff {
 		cfg.maxBackoff = 30 * time.Second
 	}
+	if cfg.readTimeout <= 0 {
+		cfg.readTimeout = 75 * time.Second
+	}
 	if cfg.logger == nil {
 		cfg.logger = log.New(io.Discard, "", 0)
 	}
@@ -175,6 +179,7 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 		return false, fmt.Errorf("connect to server: %w", err)
 	}
 	defer conn.Close()
+	conn.SetReadTimeout(cfg.readTimeout)
 
 	done := make(chan struct{})
 	defer close(done)
@@ -210,8 +215,12 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 
 		switch msg.Type {
 		case protocol.TypeUploadRequired:
+			targetURL, err := resolveUploadURL(cfg.httpBase, msg.UploadURL)
+			if err != nil {
+				return registered, fmt.Errorf("%w: unsafe upload_url: %v", errPermanentServerError, err)
+			}
 			cfg.logger.Printf("server cache miss, uploading bundle to %s...", msg.UploadURL)
-			if err := uploadBundle(ctx, cfg.httpBase+msg.UploadURL, msg.UploadToken, cfg.zipBytes); err != nil {
+			if err := uploadBundle(ctx, targetURL, msg.UploadToken, cfg.zipBytes); err != nil {
 				return registered, fmt.Errorf("upload bundle: %w", err)
 			}
 			cfg.logger.Println("bundle uploaded, awaiting registration confirmation...")
@@ -237,9 +246,15 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 }
 
 func deriveURLs(rawServer string) (wsBase, httpBase string, err error) {
-	u, err := url.Parse(strings.TrimRight(rawServer, "/"))
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawServer), "/"))
 	if err != nil {
 		return "", "", err
+	}
+	if u.Host == "" {
+		return "", "", errors.New("missing server host")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("server URL must not contain userinfo, query, or fragment")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "ws":
@@ -258,6 +273,28 @@ func deriveURLs(rawServer string) (wsBase, httpBase string, err error) {
 	return wsBase, httpBase, nil
 }
 
+func resolveUploadURL(httpBase, uploadPath string) (string, error) {
+	if !strings.HasPrefix(uploadPath, "/") || strings.HasPrefix(uploadPath, "//") {
+		return "", fmt.Errorf("upload_url %q must be a root-relative path", uploadPath)
+	}
+	base, err := url.Parse(httpBase)
+	if err != nil || base.Host == "" {
+		return "", fmt.Errorf("invalid http base %q", httpBase)
+	}
+	rel, err := url.Parse(uploadPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid upload_url %q: %w", uploadPath, err)
+	}
+	if rel.Scheme != "" || rel.Host != "" || rel.User != nil {
+		return "", fmt.Errorf("upload_url %q must not override origin", uploadPath)
+	}
+	resolved := base.ResolveReference(rel)
+	if resolved.Scheme != base.Scheme || resolved.Host != base.Host || resolved.User != nil {
+		return "", fmt.Errorf("resolved upload_url %q escapes server origin", resolved.String())
+	}
+	return resolved.String(), nil
+}
+
 func uploadBundle(ctx context.Context, uploadURL, token string, zipBytes []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(zipBytes))
 	if err != nil {
@@ -266,7 +303,12 @@ func uploadBundle(ctx context.Context, uploadURL, token string, zipBytes []byte)
 	req.Header.Set("Content-Type", "application/zip")
 	req.Header.Set("X-Upload-Token", token)
 
-	uploadClient := &http.Client{Timeout: 60 * time.Second}
+	uploadClient := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := uploadClient.Do(req)
 	if err != nil {
 		return err

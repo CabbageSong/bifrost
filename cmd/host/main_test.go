@@ -107,3 +107,37 @@ func TestHostLoopAutoReconnectsOnDisconnect(t *testing.T) {
 		t.Fatal("runHostLoop did not exit after cancel")
 	}
 }
+
+func TestResolveUploadURLPreventsSSRF(t *testing.T) {
+	_, httpBase, err := deriveURLs("https://signal.example.com/")
+	if err != nil {
+		t.Fatalf("deriveURLs failed: %v", err)
+	}
+
+	got, err := resolveUploadURL(httpBase, "/_p2p/host/bundle")
+	if err != nil || got != "https://signal.example.com/_p2p/host/bundle" {
+		t.Fatalf("resolveUploadURL valid path got (%q, %v)", got, err)
+	}
+
+	for _, bad := range []string{
+		"@127.0.0.1:8080/pwn",
+		"//127.0.0.1:8080/pwn",
+		"http://127.0.0.1:8080/pwn",
+		".evil.com/pwn",
+		"",
+	} {
+		if u, err := resolveUploadURL(httpBase, bad); err == nil {
+			t.Fatalf("expected error for unsafe upload_url %q, got %q", bad, u)
+		}
+	}
+
+	for _, badServer := range []string{
+		"http://",
+		"https://user:pass@signal.example.com",
+		"https://signal.example.com?foo=1",
+	} {
+		if _, _, err := deriveURLs(badServer); err == nil {
+			t.Fatalf("expected deriveURLs error for %q", badServer)
+		}
+	}
+}

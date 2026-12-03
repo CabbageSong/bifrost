@@ -31,8 +31,11 @@ const (
 	OpPing         byte = 0x9
 	OpPong         byte = 0xA
 
-	DefaultMaxMessageBytes = 2 << 20 // 2 MiB
-	DefaultWriteTimeout    = 10 * time.Second
+	DefaultMaxMessageBytes  = 2 << 20 // 2 MiB
+	DefaultWriteTimeout     = 10 * time.Second
+	DefaultHandshakeTimeout = 15 * time.Second
+	MaxMessageFragments     = 256
+	MaxControlFramesPerRead = 64
 )
 
 var (
@@ -170,8 +173,18 @@ func Dial(ctx context.Context, rawURL string, extraHeaders http.Header) (*Conn, 
 		return nil, fmt.Errorf("dial %s: %w", addr, err)
 	}
 
+	handshakeDeadline := time.Now().Add(DefaultHandshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(handshakeDeadline) {
+		handshakeDeadline = ctxDeadline
+	}
+	_ = netConn.SetDeadline(handshakeDeadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = netConn.Close()
+	})
+
 	keyBytes := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, keyBytes); err != nil {
+		stopCancel()
 		_ = netConn.Close()
 		return nil, err
 	}
@@ -205,17 +218,31 @@ func Dial(ctx context.Context, rawURL string, extraHeaders http.Header) (*Conn, 
 	sb.WriteString("\r\n")
 
 	if _, err := io.WriteString(netConn, sb.String()); err != nil {
+		stopCancel()
 		_ = netConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("write handshake request: %w", err)
 	}
 
 	br := bufio.NewReader(netConn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
+		stopCancel()
 		_ = netConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("read handshake response: %w", err)
 	}
 	_ = resp.Body.Close()
+
+	if !stopCancel() {
+		_ = netConn.Close()
+		return nil, ctx.Err()
+	}
+	_ = netConn.SetDeadline(time.Time{})
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = netConn.Close()
@@ -269,6 +296,8 @@ func (c *Conn) WritePing(payload []byte) error {
 func (c *Conn) ReadMessage() (byte, []byte, error) {
 	var msgOp byte
 	var msgBuf []byte
+	var dataFrames int
+	var controlFrames int
 
 	for {
 		fin, op, payload, err := c.readFrame()
@@ -276,16 +305,29 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 			return 0, nil, err
 		}
 
-		// Handle control frames inline.
+		// Handle control frames inline with a cap to prevent infinite control-frame loops.
 		switch op {
 		case OpPing:
+			controlFrames++
+			if controlFrames > MaxControlFramesPerRead {
+				return 0, nil, fmt.Errorf("%w: excessive consecutive control frames", ErrProtocol)
+			}
 			_ = c.writeFrame(OpPong, payload)
 			continue
 		case OpPong:
+			controlFrames++
+			if controlFrames > MaxControlFramesPerRead {
+				return 0, nil, fmt.Errorf("%w: excessive consecutive control frames", ErrProtocol)
+			}
 			continue
 		case OpClose:
 			_ = c.writeFrame(OpClose, nil)
 			return 0, nil, io.EOF
+		}
+
+		dataFrames++
+		if dataFrames > MaxMessageFragments {
+			return 0, nil, fmt.Errorf("%w: message exceeds maximum fragment count", ErrProtocol)
 		}
 
 		if op != OpContinuation {
