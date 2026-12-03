@@ -72,6 +72,10 @@ func main() {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
+	if (*tlsCert == "") != (*tlsKey == "") {
+		logger.Fatalf("both -tls-cert and -tls-key must be provided together")
+	}
+
 	logger.Printf("listening on %s (base-domain=%s, cache=%s)", *listenAddr, *baseDomain, *cacheDir)
 	if *tlsCert != "" && *tlsKey != "" {
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)

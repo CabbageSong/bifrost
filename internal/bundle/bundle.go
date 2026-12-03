@@ -65,18 +65,26 @@ func PackDir(dir string) ([]byte, string, error) {
 		if d.IsDir() {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlinks are not allowed in bundle: %s", p)
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%w: non-regular file %s", ErrUnsafePath, p)
 		}
 		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
 		}
-		relPaths = append(relPaths, filepath.ToSlash(rel))
+		slashRel := filepath.ToSlash(rel)
+		if slashRel == "_p2p" || strings.HasPrefix(slashRel, "_p2p/") {
+			return fmt.Errorf("%w: reserved _p2p path %s", ErrUnsafePath, slashRel)
+		}
+		relPaths = append(relPaths, slashRel)
 		return nil
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("walk web dir: %w", err)
+	}
+
+	if len(relPaths) > DefaultMaxFiles {
+		return nil, "", ErrTooManyFiles
 	}
 
 	sort.Strings(relPaths)
@@ -92,6 +100,7 @@ func PackDir(dir string) ([]byte, string, error) {
 		return nil, "", ErrMissingIndexHTML
 	}
 
+	var totalUncompressed int64
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, rp := range relPaths {
@@ -100,6 +109,11 @@ func PackDir(dir string) ([]byte, string, error) {
 		if err != nil {
 			_ = zw.Close()
 			return nil, "", fmt.Errorf("read %s: %w", rp, err)
+		}
+		totalUncompressed += int64(len(data))
+		if totalUncompressed > DefaultMaxUncompressedBytes {
+			_ = zw.Close()
+			return nil, "", ErrBundleTooLarge
 		}
 		hdr := &zip.FileHeader{
 			Name:     rp,
@@ -122,6 +136,9 @@ func PackDir(dir string) ([]byte, string, error) {
 	}
 
 	raw := buf.Bytes()
+	if int64(len(raw)) > DefaultMaxCompressedBytes {
+		return nil, "", ErrBundleTooLarge
+	}
 	sum := sha256.Sum256(raw)
 	return raw, hex.EncodeToString(sum[:]), nil
 }
@@ -172,7 +189,18 @@ func (s *Store) Put(expectedSHA256 string, r io.Reader) error {
 		return ErrInvalidSHA256
 	}
 	if s.Has(expectedSHA256) {
-		_, _ = io.Copy(io.Discard, io.LimitReader(r, s.MaxCompressedBytes+1))
+		hasher := sha256.New()
+		written, err := io.Copy(hasher, io.LimitReader(r, s.MaxCompressedBytes+1))
+		if err != nil {
+			return fmt.Errorf("read bundle upload: %w", err)
+		}
+		if written > s.MaxCompressedBytes {
+			return ErrBundleTooLarge
+		}
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if actualSHA != expectedSHA256 {
+			return fmt.Errorf("%w: expected %s, got %s", ErrSHA256Mismatch, expectedSHA256, actualSHA)
+		}
 		return nil
 	}
 
@@ -260,6 +288,9 @@ func (s *Store) extractZipSafely(zipPath, destDir string) error {
 		rel, err := filepath.Rel(cleanDest, targetPath)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("%w: %s", ErrUnsafePath, f.Name)
+		}
+		if rel == "_p2p" || strings.HasPrefix(rel, "_p2p"+string(filepath.Separator)) {
+			return fmt.Errorf("%w: reserved _p2p path %s", ErrUnsafePath, f.Name)
 		}
 
 		if f.FileInfo().IsDir() {

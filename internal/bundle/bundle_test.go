@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -88,5 +90,81 @@ func TestStoreRejectsZipSlipAndMismatch(t *testing.T) {
 	wrongSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	if err := store.Put(wrongSHA, bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrSHA256Mismatch) {
 		t.Fatalf("expected ErrSHA256Mismatch, got %v", err)
+	}
+}
+
+func TestStoreLimitsCachedVerifyReservedPathAndConcurrency(t *testing.T) {
+	// 1. Missing index.html rejected in PackDir.
+	noIdxDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(noIdxDir, "only.txt"), []byte("x"), 0o644)
+	if _, _, err := PackDir(noIdxDir); !errors.Is(err, ErrMissingIndexHTML) {
+		t.Fatalf("expected ErrMissingIndexHTML, got %v", err)
+	}
+
+	// 2. Reserved _p2p directory rejected in PackDir.
+	reservedDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(reservedDir, "index.html"), []byte("ok"), 0o644)
+	_ = os.MkdirAll(filepath.Join(reservedDir, "_p2p"), 0o755)
+	_ = os.WriteFile(filepath.Join(reservedDir, "_p2p", "evil.js"), []byte("x"), 0o644)
+	if _, _, err := PackDir(reservedDir); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath for _p2p dir, got %v", err)
+	}
+
+	// 3. Zip bomb exceeding MaxUncompressedBytes rejected.
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.MaxUncompressedBytes = 1024
+	store.MaxFiles = 4
+
+	var bombBuf bytes.Buffer
+	zw := zip.NewWriter(&bombBuf)
+	w, _ := zw.Create("index.html")
+	_, _ = w.Write([]byte(strings.Repeat("A", 4096)))
+	_ = zw.Close()
+	bombSum := sha256.Sum256(bombBuf.Bytes())
+	bombSHA := hex.EncodeToString(bombSum[:])
+	if err := store.Put(bombSHA, bytes.NewReader(bombBuf.Bytes())); !errors.Is(err, ErrBundleTooLarge) {
+		t.Fatalf("expected ErrBundleTooLarge on zip bomb, got %v", err)
+	}
+
+	// 4. Too many files rejected.
+	var manyBuf bytes.Buffer
+	zwMany := zip.NewWriter(&manyBuf)
+	for _, name := range []string{"index.html", "a.js", "b.js", "c.js", "d.js"} {
+		fw, _ := zwMany.Create(name)
+		_, _ = fw.Write([]byte("1"))
+	}
+	_ = zwMany.Close()
+	manySum := sha256.Sum256(manyBuf.Bytes())
+	manySHA := hex.EncodeToString(manySum[:])
+	if err := store.Put(manySHA, bytes.NewReader(manyBuf.Bytes())); !errors.Is(err, ErrTooManyFiles) {
+		t.Fatalf("expected ErrTooManyFiles, got %v", err)
+	}
+
+	// 5. Concurrent Store.Put + SHA-256 verification even when already cached.
+	validDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(validDir, "index.html"), []byte("valid"), 0o644)
+	validRaw, validSHA, err := PackDir(validDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := store.Put(validSHA, bytes.NewReader(validRaw)); err != nil {
+				t.Errorf("concurrent Store.Put failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Cached SHA must still reject corrupted/forged upload body!
+	if err := store.Put(validSHA, bytes.NewReader([]byte("forged-bytes"))); !errors.Is(err, ErrSHA256Mismatch) {
+		t.Fatalf("expected ErrSHA256Mismatch on cached SHA with bad payload, got %v", err)
 	}
 }
