@@ -1,0 +1,22 @@
+# Go binaries & build artifacts
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
+
+# Local runtime data & keys
+data/
+bundles/
+*.pem
+*.key
+.env
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store

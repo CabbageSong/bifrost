@@ -1,0 +1,88 @@
+# p2p-web
+
+基于 WebRTC DataChannel 与通配符域名（`*.example.com`）实现的 P2P 网页访问系统。
+
+* **Server（公网）**：持有通配符 TLS 证书，负责 `room_id ↔ host_id` 绑定管理、Host P-256 签名鉴权、按 SHA-256 去重的静态前端托管（支持 SPA 回退）以及 WebRTC 信令搭桥。
+* **Host（内网 / NAT 后）**：持有本地 P-256 私钥，提供静态前端包并向 Server 注册，与浏览器建立纯 P2P 连接，承载所有业务 RPC、流式传输与终端用户鉴权。
+* **Client（浏览器）**：直接访问 `https://{room_id}.example.com`，获得与普通网页一致的访问体验，通过前端基础库（`p2p-sdk.js`）经由 DataChannel 与 Host 交互。
+
+## 文档索引
+
+* [系统架构设计](docs/architecture.md)
+* [前端 SDK 与传输协议规范](docs/sdk.md)
+* [分阶段实现路线图](docs/roadmap.md)
+* [Agent 与工程协作规范](AGENTS.md)
+
+## 目录结构
+
+```text
+p2p-web/
+├── cmd/
+│   ├── server/          # 公网信令与静态托管服务端入口
+│   └── host/            # 内网 Host 客户端入口（密钥生成、打包、注册、信令接入）
+├── internal/
+│   ├── auth/            # P-256 密钥生成、公钥编码、防重放签名与验签
+│   ├── bundle/          # 静态前端 Zip 打包、SHA-256 校验、防路径穿越解压与 CAS 缓存
+│   ├── protocol/        # Host/Client 与 Server 之间的信令及注册协议定义
+│   ├── room/            # room_id <-> host_id 静态绑定表与在线房间状态管理
+│   ├── server/          # HTTP 静态托管、SPA 回退、Host 上传接口与信令路由
+│   └── ws/              # 零外部依赖的 RFC 6455 WebSocket 实现（服务端 & 客户端）
+├── docs/                # 架构、SDK 与路线图文档
+├── AGENTS.md
+└── go.mod
+```
+
+## 快速开始（阶段一）
+
+> 阶段一零外部依赖，仅使用 Go 标准库（需 Go 1.22+）。
+
+### 1. 运行测试
+
+```bash
+go test -v ./...
+```
+
+### 2. 生成 Host P-256 密钥并获取 `host_id`
+
+```bash
+go run ./cmd/host keygen -out ./host.key
+```
+
+命令会在终端打印公钥编码（`host_id`）。
+
+### 3. 配置房间绑定并启动 Server
+
+创建一个绑定配置文件 `rooms.json`：
+
+```json
+{
+  "demo": "<上一步打印的 host_id>"
+}
+```
+
+启动 Server（本地开发模式可使用 HTTP，生产环境前置 TLS 或启用证书）：
+
+```bash
+go run ./cmd/server \
+  -listen :8080 \
+  -base-domain example.com \
+  -rooms ./rooms.json \
+  -cache-dir ./data/bundles
+```
+
+### 4. 启动 Host 注册房间并按需上传前端包
+
+```bash
+go run ./cmd/host run \
+  -key ./host.key \
+  -server http://127.0.0.1:8080 \
+  -web-dir ./examples/hello-web
+```
+
+Host 会自动将 `./examples/hello-web` 打包为 zip 并计算 SHA-256，携带防重放签名连接 Server；若 Server 缓存未命中，会自动上传并激活房间。
+
+### 5. 访问静态页面
+
+```bash
+curl -H "Host: demo.example.com" http://127.0.0.1:8080/
+```
