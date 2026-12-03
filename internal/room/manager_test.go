@@ -66,7 +66,7 @@ func TestRemoveClientDoesNotLeakAcrossReplacedRoomSession(t *testing.T) {
 	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	mgr.ActivateRoom("demo", hostID, sha, nil)
 
-	clientID, _, err := mgr.RegisterClient("demo", nil)
+	sess, _, err := mgr.RegisterClient("demo", nil)
 	if err != nil {
 		t.Fatalf("RegisterClient failed: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestRemoveClientDoesNotLeakAcrossReplacedRoomSession(t *testing.T) {
 	newHostConn := &ws.Conn{}
 	mgr.ActivateRoom("demo", hostID, sha, newHostConn)
 
-	if hc := mgr.RemoveClient("demo", clientID, nil); hc != nil {
+	if hc := mgr.RemoveClient("demo", sess.ID, nil); hc != nil {
 		t.Fatalf("expected nil hostConn when removing client from replaced session, got %v", hc)
 	}
 }

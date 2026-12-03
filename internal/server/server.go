@@ -32,6 +32,9 @@ type Config struct {
 	ICEServers     []protocol.ICEServer
 	MaxAuthSkew    time.Duration
 	UploadTokenTTL time.Duration
+	PingInterval   time.Duration
+	PongTimeout    time.Duration
+	WriteTimeout   time.Duration
 	Logger         *log.Logger
 }
 
@@ -51,6 +54,15 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	}
 	if cfg.UploadTokenTTL <= 0 {
 		cfg.UploadTokenTTL = 5 * time.Minute
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = 20 * time.Second
+	}
+	if cfg.PongTimeout <= 0 {
+		cfg.PongTimeout = 60 * time.Second
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 5 * time.Second
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -109,6 +121,8 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	stopKeepalive := s.startKeepalive(conn)
+	defer stopKeepalive()
 
 	var msg protocol.Message
 	if err := conn.ReadJSON(&msg); err != nil {
@@ -177,11 +191,7 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 			if in.ClientID == "" {
 				continue
 			}
-			clientConn, ok := s.rooms.GetClientConn(roomID, in.ClientID)
-			if !ok {
-				continue
-			}
-			_ = clientConn.WriteJSON(in)
+			s.rooms.SendToClient(roomID, in.ClientID, in)
 		}
 	}
 }
@@ -239,8 +249,10 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 		return
 	}
 	defer conn.Close()
+	stopKeepalive := s.startKeepalive(conn)
+	defer stopKeepalive()
 
-	clientID, hostConn, err := s.rooms.RegisterClient(roomID, conn)
+	sess, hostConn, err := s.rooms.RegisterClient(roomID, conn)
 	if err != nil {
 		code := protocol.ErrCodeRoomOffline
 		if errors.Is(err, room.ErrRoomNotFound) {
@@ -249,6 +261,7 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 		_ = sendWSError(conn, code, err.Error())
 		return
 	}
+	clientID := sess.ID
 
 	defer func() {
 		if hc := s.rooms.RemoveClient(roomID, clientID, conn); hc != nil {
@@ -267,6 +280,22 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 	}); err != nil {
 		return
 	}
+
+	writeStop := make(chan struct{})
+	defer close(writeStop)
+	go func() {
+		for {
+			select {
+			case <-writeStop:
+				return
+			case outMsg := <-sess.SendCh:
+				if err := conn.WriteJSON(outMsg); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	for {
 		var in protocol.Message
@@ -419,4 +448,29 @@ func sendWSError(conn *ws.Conn, code, msg string) error {
 		Code:    code,
 		Message: msg,
 	})
+}
+
+func (s *Server) startKeepalive(conn *ws.Conn) func() {
+	conn.SetReadTimeout(s.cfg.PongTimeout)
+	conn.SetWriteTimeout(s.cfg.WriteTimeout)
+
+	stopCh := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(s.cfg.PingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if err := conn.WritePing(nil); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(stopCh)
+	}
 }

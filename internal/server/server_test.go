@@ -242,3 +242,115 @@ func TestPhase1EndToEnd(t *testing.T) {
 		t.Fatalf("expected immediate registered on cache hit, got %+v", hitMsg)
 	}
 }
+
+func TestKeepaliveKeepsHealthyHostAndEvictsDeadHost(t *testing.T) {
+	hostKey, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes, bundleSHA, err := bundle.PackDir(webDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rooms, err := room.NewManager(map[string]string{"demo": hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := bundle.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(bundleSHA, bytes.NewReader(zipBytes)); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(Config{
+		BaseDomain:   "example.com",
+		PingInterval: 20 * time.Millisecond,
+		PongTimeout:  70 * time.Millisecond,
+		WriteTimeout: 50 * time.Millisecond,
+		Logger:       log.New(io.Discard, "", 0),
+	}, rooms, store)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostConn.Close()
+
+	now := time.Now().Unix()
+	sig, _ := auth.SignRegistration(hostKey, bundleSHA, now)
+	_ = hostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now,
+		Signature:    sig,
+	})
+
+	var reg protocol.Message
+	if err := hostConn.ReadJSON(&reg); err != nil || reg.Type != protocol.TypeRegistered {
+		t.Fatalf("expected registered, got %+v (err=%v)", reg, err)
+	}
+
+	// Start a reader loop on hostConn so it automatically responds to Server Pings with Pongs.
+	stopRead := make(chan struct{})
+	go func() {
+		for {
+			var m protocol.Message
+			if err := hostConn.ReadJSON(&m); err != nil {
+				close(stopRead)
+				return
+			}
+		}
+	}()
+
+	// Wait > 2x PongTimeout: room must stay online because host replies to Pings.
+	time.Sleep(160 * time.Millisecond)
+	if _, err := rooms.GetBundleSHA("demo"); err != nil {
+		t.Fatalf("healthy host was unexpectedly evicted: %v", err)
+	}
+
+	// Now connect a second host that stops reading (never replies Pong) -> must be evicted.
+	deadHost, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deadHost.Close()
+
+	now2 := time.Now().Unix()
+	sig2, _ := auth.SignRegistration(hostKey, bundleSHA, now2)
+	_ = deadHost.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now2,
+		Signature:    sig2,
+	})
+	var reg2 protocol.Message
+	if err := deadHost.ReadJSON(&reg2); err != nil || reg2.Type != protocol.TypeRegistered {
+		t.Fatalf("expected registered for deadHost, got %+v (err=%v)", reg2, err)
+	}
+	<-stopRead // Previous host was displaced.
+
+	// Do NOT read from deadHost; wait for PongTimeout to expire.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := rooms.GetBundleSHA("demo"); err != nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("silent dead host was not evicted after PongTimeout")
+}

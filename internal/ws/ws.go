@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -30,6 +32,7 @@ const (
 	OpPong         byte = 0xA
 
 	DefaultMaxMessageBytes = 2 << 20 // 2 MiB
+	DefaultWriteTimeout    = 10 * time.Second
 )
 
 var (
@@ -45,6 +48,8 @@ type Conn struct {
 	isClient bool
 
 	maxMessageBytes int64
+	readTimeoutNs   atomic.Int64
+	writeTimeoutNs  atomic.Int64
 	writeMu         sync.Mutex
 	closeOnce       sync.Once
 }
@@ -110,13 +115,15 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		return nil, fmt.Errorf("flush upgrade response: %w", err)
 	}
 
-	return &Conn{
+	c := &Conn{
 		netConn:         netConn,
 		br:              rw.Reader,
 		bw:              rw.Writer,
 		isClient:        false,
 		maxMessageBytes: DefaultMaxMessageBytes,
-	}, nil
+	}
+	c.SetWriteTimeout(DefaultWriteTimeout)
+	return c, nil
 }
 
 // Dial connects to a ws:// or wss:// endpoint and performs the RFC 6455 handshake.
@@ -214,13 +221,43 @@ func Dial(ctx context.Context, rawURL string, extraHeaders http.Header) (*Conn, 
 		return nil, fmt.Errorf("%w: invalid Sec-WebSocket-Accept", ErrProtocol)
 	}
 
-	return &Conn{
+	c := &Conn{
 		netConn:         netConn,
 		br:              br,
 		bw:              bufio.NewWriter(netConn),
 		isClient:        true,
 		maxMessageBytes: DefaultMaxMessageBytes,
-	}, nil
+	}
+	c.SetWriteTimeout(DefaultWriteTimeout)
+	return c, nil
+}
+
+// SetReadTimeout sets the idle read timeout refreshed before reading each frame.
+// Zero or negative disables automatic read deadlines.
+func (c *Conn) SetReadTimeout(d time.Duration) {
+	if d <= 0 {
+		c.readTimeoutNs.Store(0)
+		if c.netConn != nil {
+			_ = c.netConn.SetReadDeadline(time.Time{})
+		}
+		return
+	}
+	c.readTimeoutNs.Store(int64(d))
+}
+
+// SetWriteTimeout sets the per-frame write timeout.
+// Zero or negative disables automatic write deadlines.
+func (c *Conn) SetWriteTimeout(d time.Duration) {
+	if d <= 0 {
+		c.writeTimeoutNs.Store(0)
+		return
+	}
+	c.writeTimeoutNs.Store(int64(d))
+}
+
+// WritePing sends a WebSocket Ping control frame.
+func (c *Conn) WritePing(payload []byte) error {
+	return c.writeFrame(OpPing, payload)
 }
 
 // ReadMessage reads a complete WebSocket data message (handling fragmentation and control frames).
@@ -267,6 +304,9 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 }
 
 func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
+	if rt := c.readTimeoutNs.Load(); rt > 0 && c.netConn != nil {
+		_ = c.netConn.SetReadDeadline(time.Now().Add(time.Duration(rt)))
+	}
 	var hdr [2]byte
 	if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
 		return false, 0, nil, err
@@ -333,6 +373,18 @@ func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 func (c *Conn) writeFrame(op byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	var deadline time.Time
+	if wt := c.writeTimeoutNs.Load(); wt > 0 {
+		deadline = time.Now().Add(time.Duration(wt))
+	}
+	return c.writeFrameLocked(op, payload, deadline)
+}
+
+func (c *Conn) writeFrameLocked(op byte, payload []byte, deadline time.Time) error {
+	if c.netConn != nil {
+		_ = c.netConn.SetWriteDeadline(deadline)
+	}
 
 	var hdr [14]byte
 	hdr[0] = 0x80 | (op & 0x0F)
@@ -410,11 +462,17 @@ func (c *Conn) ReadJSON(v any) error {
 	return json.Unmarshal(payload, v)
 }
 
-// Close closes the underlying TCP connection gracefully.
+// Close closes the underlying TCP connection without blocking on stalled writes.
 func (c *Conn) Close() error {
+	if c == nil || c.netConn == nil {
+		return nil
+	}
 	var err error
 	c.closeOnce.Do(func() {
-		_ = c.writeFrame(OpClose, nil)
+		if c.writeMu.TryLock() {
+			_ = c.writeFrameLocked(OpClose, nil, time.Now().Add(100*time.Millisecond))
+			c.writeMu.Unlock()
+		}
 		err = c.netConn.Close()
 	})
 	return err

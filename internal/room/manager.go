@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"github.com/p2p-web/p2p-web/internal/auth"
+	"github.com/p2p-web/p2p-web/internal/protocol"
 	"github.com/p2p-web/p2p-web/internal/ws"
 )
+
+const DefaultClientSendQueueSize = 32
 
 var (
 	ErrRoomNotFound       = errors.New("room not found")
@@ -22,13 +25,20 @@ var (
 	ErrInvalidUploadToken = errors.New("invalid or expired upload token")
 )
 
+// ClientSession represents an active browser signaling connection with an isolated outbound queue.
+type ClientSession struct {
+	ID     string
+	Conn   *ws.Conn
+	SendCh chan protocol.Message
+}
+
 // OnlineRoom holds runtime state for a registered and connected room.
 type OnlineRoom struct {
 	RoomID       string
 	HostID       string
 	BundleSHA256 string
 	HostConn     *ws.Conn
-	Clients      map[string]*ws.Conn
+	Clients      map[string]*ClientSession
 }
 
 // PendingUpload tracks a one-time upload token issued when a bundle is not cached.
@@ -137,14 +147,14 @@ func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws
 		HostID:       hostID,
 		BundleSHA256: bundleSHA256,
 		HostConn:     hostConn,
-		Clients:      make(map[string]*ws.Conn),
+		Clients:      make(map[string]*ClientSession),
 	}
 	m.mu.Unlock()
 
 	if old != nil && old.HostConn != nil && old.HostConn != hostConn {
 		_ = old.HostConn.Close()
 		for _, c := range old.Clients {
-			_ = c.Close()
+			_ = c.Conn.Close()
 		}
 	}
 }
@@ -160,7 +170,7 @@ func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
 	delete(m.onlineRooms, roomID)
 	clients := make([]*ws.Conn, 0, len(cur.Clients))
 	for _, c := range cur.Clients {
-		clients = append(clients, c)
+		clients = append(clients, c.Conn)
 	}
 	m.mu.Unlock()
 
@@ -183,22 +193,27 @@ func (m *Manager) GetBundleSHA(roomID string) (string, error) {
 	return r.BundleSHA256, nil
 }
 
-// RegisterClient attaches a browser signaling connection to an online room and returns a new client_id.
-func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (clientID string, hostConn *ws.Conn, err error) {
+// RegisterClient attaches a browser signaling connection to an online room and returns its ClientSession.
+func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *ClientSession, hostConn *ws.Conn, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if _, bound := m.roomToHost[roomID]; !bound {
-		return "", nil, ErrRoomNotFound
+		return nil, nil, ErrRoomNotFound
 	}
 	r, ok := m.onlineRooms[roomID]
 	if !ok {
-		return "", nil, ErrRoomOffline
+		return nil, nil, ErrRoomOffline
 	}
 
-	clientID = "c_" + randomHex(8)
-	r.Clients[clientID] = clientConn
-	return clientID, r.HostConn, nil
+	clientID := "c_" + randomHex(8)
+	sess = &ClientSession{
+		ID:     clientID,
+		Conn:   clientConn,
+		SendCh: make(chan protocol.Message, DefaultClientSendQueueSize),
+	}
+	r.Clients[clientID] = sess
+	return sess, r.HostConn, nil
 }
 
 // RemoveClient removes a browser signaling connection from an online room
@@ -212,23 +227,35 @@ func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws
 		return nil
 	}
 	cur, exists := r.Clients[clientID]
-	if !exists || cur != clientConn {
+	if !exists || cur.Conn != clientConn {
 		return nil
 	}
 	delete(r.Clients, clientID)
 	return r.HostConn
 }
 
-// GetClientConn looks up an active client signaling connection in a room.
-func (m *Manager) GetClientConn(roomID, clientID string) (*ws.Conn, bool) {
+// SendToClient enqueues a signaling message for a client without blocking the caller.
+// If the client's outbound queue is full, the stalled client connection is closed.
+func (m *Manager) SendToClient(roomID, clientID string, msg protocol.Message) bool {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	r, ok := m.onlineRooms[roomID]
 	if !ok {
-		return nil, false
+		m.mu.RUnlock()
+		return false
 	}
-	c, exists := r.Clients[clientID]
-	return c, exists
+	sess, exists := r.Clients[clientID]
+	m.mu.RUnlock()
+	if !exists {
+		return false
+	}
+
+	select {
+	case sess.SendCh <- msg:
+		return true
+	default:
+		_ = sess.Conn.Close()
+		return false
+	}
 }
 
 // IssueUploadToken creates a one-time upload token bound to a pending host registration.

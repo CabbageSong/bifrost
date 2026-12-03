@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWebSocketRoundTrip(t *testing.T) {
@@ -146,4 +147,45 @@ func TestReadFrameRejects64BitOverflowAndOversizedFrames(t *testing.T) {
 			t.Fatalf("payload mismatch: len=%d, want %d", len(got), len(payload))
 		}
 	})
+}
+
+func TestCloseDoesNotDeadlockOnBlockedWrite(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	conn := &Conn{
+		netConn:         c1,
+		br:              bufio.NewReader(c1),
+		bw:              bufio.NewWriterSize(c1, 64),
+		isClient:        false,
+		maxMessageBytes: DefaultMaxMessageBytes,
+	}
+	// Disable write timeout so write blocks indefinitely until Close() unblocks it.
+	conn.SetWriteTimeout(0)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		// Peer c2 never reads, so writing >64B blocks inside net.Pipe while holding writeMu.
+		writeDone <- conn.WriteText([]byte(strings.Repeat("X", 4096)))
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = conn.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Conn.Close() deadlocked on blocked write")
+	}
+
+	select {
+	case <-writeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked WriteText did not unblock after Conn.Close()")
+	}
 }
