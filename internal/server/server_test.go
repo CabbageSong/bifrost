@@ -125,11 +125,16 @@ func TestPhase1EndToEnd(t *testing.T) {
 	}
 
 	// 6. Verify static serving, SPA fallback, and 404 for missing static asset.
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	assertGET := func(path string, wantStatus int, wantBody string) {
 		t.Helper()
 		r, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
 		r.Host = "demo.example.com"
-		res, err := http.DefaultClient.Do(r)
+		res, err := noRedirectClient.Do(r)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", path, err)
 		}
@@ -144,6 +149,7 @@ func TestPhase1EndToEnd(t *testing.T) {
 	}
 
 	assertGET("/", http.StatusOK, indexHTML)
+	assertGET("/index.html", http.StatusOK, indexHTML)
 	assertGET("/app.js", http.StatusOK, "window.ok=true;")
 	assertGET("/settings/profile", http.StatusOK, indexHTML) // SPA fallback
 	assertGET("/missing.js", http.StatusNotFound, "")        // Static asset 404

@@ -371,10 +371,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 
 	st, err := os.Stat(targetPath)
 	if err == nil && !st.IsDir() {
-		if rel == "index.html" {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		http.ServeFile(w, r, targetPath)
+		serveStaticFile(w, r, targetPath, path.Base(cleanURLPath) == "index.html")
 		return
 	}
 
@@ -382,8 +379,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 	if err == nil && st.IsDir() {
 		dirIdx := filepath.Join(targetPath, "index.html")
 		if idxStat, idxErr := os.Stat(dirIdx); idxErr == nil && !idxStat.IsDir() {
-			w.Header().Set("Cache-Control", "no-cache")
-			http.ServeFile(w, r, dirIdx)
+			serveStaticFile(w, r, dirIdx, true)
 			return
 		}
 	}
@@ -399,8 +395,26 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 }
 
 func serveIndexHTML(w http.ResponseWriter, r *http.Request, bundleDir string) {
-	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeFile(w, r, filepath.Join(bundleDir, "index.html"))
+	serveStaticFile(w, r, filepath.Join(bundleDir, "index.html"), true)
+}
+
+func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, noCache bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if noCache {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 }
 
 func isSubPath(baseDir, targetPath string) bool {
