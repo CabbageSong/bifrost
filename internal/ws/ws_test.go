@@ -189,3 +189,66 @@ func TestCloseDoesNotDeadlockOnBlockedWrite(t *testing.T) {
 		t.Fatal("blocked WriteText did not unblock after Conn.Close()")
 	}
 }
+
+func TestRFC6455FramingValidation(t *testing.T) {
+	cases := []struct {
+		name     string
+		isClient bool
+		raw      []byte
+	}{
+		{
+			name:     "unmasked_client_frame_rejected_by_server",
+			isClient: false,
+			raw:      []byte{0x80 | OpText, 0x02, 'h', 'i'},
+		},
+		{
+			name:     "masked_server_frame_rejected_by_client",
+			isClient: true,
+			raw:      []byte{0x80 | OpText, 0x80 | 0x02, 1, 2, 3, 4, 'h' ^ 1, 'i' ^ 2},
+		},
+		{
+			name:     "nonzero_rsv_bits_rejected",
+			isClient: false,
+			raw:      []byte{0x80 | 0x40 | OpText, 0x80 | 0x00, 0, 0, 0, 0},
+		},
+		{
+			name:     "fragmented_control_frame_rejected",
+			isClient: false,
+			raw:      []byte{OpPing, 0x80 | 0x00, 0, 0, 0, 0}, // FIN=0 on Ping
+		},
+		{
+			name:     "oversized_control_frame_rejected",
+			isClient: false,
+			raw:      []byte{0x80 | OpPing, 0x80 | 126, 0, 126},
+		},
+		{
+			name:     "unknown_opcode_rejected",
+			isClient: false,
+			raw:      []byte{0x80 | 0x03, 0x80 | 0x00, 0, 0, 0, 0},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			conn := &Conn{
+				netConn:         c1,
+				br:              bufio.NewReader(c1),
+				bw:              bufio.NewWriter(c1),
+				isClient:        tc.isClient,
+				maxMessageBytes: DefaultMaxMessageBytes,
+			}
+			go func() {
+				_, _ = c2.Write(tc.raw)
+			}()
+
+			_, _, err := conn.ReadMessage()
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("expected ErrProtocol, got %v", err)
+			}
+		})
+	}
+}

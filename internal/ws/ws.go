@@ -88,6 +88,11 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
 		return nil, fmt.Errorf("%w: missing Sec-WebSocket-Key", ErrProtocol)
 	}
+	if ver := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")); ver != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "unsupported websocket version", http.StatusUpgradeRequired)
+		return nil, fmt.Errorf("%w: unsupported Sec-WebSocket-Version %q", ErrProtocol, ver)
+	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -313,9 +318,33 @@ func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 	}
 
 	fin = (hdr[0] & 0x80) != 0
+	if (hdr[0] & 0x70) != 0 {
+		return false, 0, nil, fmt.Errorf("%w: non-zero RSV bits", ErrProtocol)
+	}
 	op = hdr[0] & 0x0F
+	switch op {
+	case OpContinuation, OpText, OpBinary, OpClose, OpPing, OpPong:
+	default:
+		return false, 0, nil, fmt.Errorf("%w: unknown opcode 0x%x", ErrProtocol, op)
+	}
+
 	masked := (hdr[1] & 0x80) != 0
+	if !c.isClient && !masked {
+		return false, 0, nil, fmt.Errorf("%w: client frame must be masked", ErrProtocol)
+	}
+	if c.isClient && masked {
+		return false, 0, nil, fmt.Errorf("%w: server frame must not be masked", ErrProtocol)
+	}
+
 	length := uint64(hdr[1] & 0x7F)
+	if op >= 0x8 {
+		if !fin {
+			return false, 0, nil, fmt.Errorf("%w: fragmented control frame", ErrProtocol)
+		}
+		if length > 125 {
+			return false, 0, nil, fmt.Errorf("%w: control frame payload exceeds 125 bytes", ErrProtocol)
+		}
+	}
 
 	switch length {
 	case 126:
