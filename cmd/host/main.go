@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -63,6 +65,19 @@ func runKeygen(args []string) {
 	fmt.Printf("Host ID (bind this to your room_id on Server):\n%s\n", hostID)
 }
 
+type hostLoopConfig struct {
+	privKey        *ecdsa.PrivateKey
+	hostID         string
+	wsBase         string
+	httpBase       string
+	zipBytes       []byte
+	bundleSHA      string
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	logger         *log.Logger
+	onRegistered   func(roomID string)
+}
+
 func runHost(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	keyPath := fs.String("key", "./host.key", "path to P-256 private key PEM")
@@ -92,60 +107,131 @@ func runHost(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := ws.Dial(ctx, wsURL+server.PathHostRegister, nil)
+	err = runHostLoop(ctx, hostLoopConfig{
+		privKey:        privKey,
+		hostID:         hostID,
+		wsBase:         wsURL,
+		httpBase:       httpBase,
+		zipBytes:       zipBytes,
+		bundleSHA:      bundleSHA,
+		initialBackoff: time.Second,
+		maxBackoff:     30 * time.Second,
+		logger:         logger,
+	})
 	if err != nil {
-		logger.Fatalf("connect to server failed: %v", err)
+		logger.Fatalf("%v", err)
+	}
+}
+
+var errPermanentServerError = errors.New("permanent server error")
+
+func runHostLoop(ctx context.Context, cfg hostLoopConfig) error {
+	if cfg.initialBackoff <= 0 {
+		cfg.initialBackoff = time.Second
+	}
+	if cfg.maxBackoff < cfg.initialBackoff {
+		cfg.maxBackoff = 30 * time.Second
+	}
+	if cfg.logger == nil {
+		cfg.logger = log.New(io.Discard, "", 0)
+	}
+
+	backoff := cfg.initialBackoff
+	for {
+		registered, err := runSingleSession(ctx, cfg)
+		if ctx.Err() != nil {
+			cfg.logger.Println("host stopped")
+			return nil
+		}
+		if errors.Is(err, errPermanentServerError) {
+			return err
+		}
+		if registered {
+			backoff = cfg.initialBackoff
+		}
+
+		cfg.logger.Printf("session ended (%v), reconnecting in %s...", err, backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			cfg.logger.Println("host stopped")
+			return nil
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > cfg.maxBackoff {
+			backoff = cfg.maxBackoff
+		}
+	}
+}
+
+func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool, err error) {
+	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+	conn, err := ws.Dial(dialCtx, cfg.wsBase+server.PathHostRegister, nil)
+	cancelDial()
+	if err != nil {
+		return false, fmt.Errorf("connect to server: %w", err)
 	}
 	defer conn.Close()
 
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
 	}()
 
 	ts := time.Now().Unix()
-	sig, err := auth.SignRegistration(privKey, bundleSHA, ts)
+	sig, err := auth.SignRegistration(cfg.privKey, cfg.bundleSHA, ts)
 	if err != nil {
-		logger.Fatalf("sign registration failed: %v", err)
+		return false, fmt.Errorf("%w: sign registration: %v", errPermanentServerError, err)
 	}
 
 	if err := conn.WriteJSON(protocol.Message{
 		Type:         protocol.TypeRegister,
-		HostID:       hostID,
-		BundleSHA256: bundleSHA,
+		HostID:       cfg.hostID,
+		BundleSHA256: cfg.bundleSHA,
 		Timestamp:    ts,
 		Signature:    sig,
 	}); err != nil {
-		logger.Fatalf("send register message failed: %v", err)
+		return false, fmt.Errorf("send register message: %w", err)
 	}
 
 	for {
 		var msg protocol.Message
 		if err := conn.ReadJSON(&msg); err != nil {
-			if ctx.Err() != nil {
-				logger.Println("host stopped")
-				return
-			}
-			logger.Fatalf("signaling connection closed: %v", err)
+			return registered, fmt.Errorf("signaling connection closed: %w", err)
 		}
 
 		switch msg.Type {
 		case protocol.TypeUploadRequired:
-			logger.Printf("server cache miss, uploading bundle to %s...", msg.UploadURL)
-			if err := uploadBundle(ctx, httpBase+msg.UploadURL, msg.UploadToken, zipBytes); err != nil {
-				logger.Fatalf("upload bundle failed: %v", err)
+			cfg.logger.Printf("server cache miss, uploading bundle to %s...", msg.UploadURL)
+			if err := uploadBundle(ctx, cfg.httpBase+msg.UploadURL, msg.UploadToken, cfg.zipBytes); err != nil {
+				return registered, fmt.Errorf("upload bundle: %w", err)
 			}
-			logger.Println("bundle uploaded, awaiting registration confirmation...")
+			cfg.logger.Println("bundle uploaded, awaiting registration confirmation...")
 
 		case protocol.TypeRegistered:
-			logger.Printf("room %q is now ONLINE (bundle sha256=%s)", msg.RoomID, msg.BundleSHA256)
+			registered = true
+			cfg.logger.Printf("room %q is now ONLINE (bundle sha256=%s)", msg.RoomID, msg.BundleSHA256)
+			if cfg.onRegistered != nil {
+				cfg.onRegistered(msg.RoomID)
+			}
 
 		case protocol.TypeOffer, protocol.TypeICECandidate, protocol.TypeClientDisconnected:
 			// Phase 2 will attach WebRTC PeerConnection handling here.
-			logger.Printf("received signaling event type=%s client_id=%s", msg.Type, msg.ClientID)
+			cfg.logger.Printf("received signaling event type=%s client_id=%s", msg.Type, msg.ClientID)
 
 		case protocol.TypeError:
-			logger.Fatalf("server returned error [%s]: %s", msg.Code, msg.Message)
+			if msg.Code == protocol.ErrCodeHostNotBound {
+				return registered, fmt.Errorf("%w [%s]: %s", errPermanentServerError, msg.Code, msg.Message)
+			}
+			return registered, fmt.Errorf("server returned error [%s]: %s", msg.Code, msg.Message)
 		}
 	}
 }
@@ -180,7 +266,8 @@ func uploadBundle(ctx context.Context, uploadURL, token string, zipBytes []byte)
 	req.Header.Set("Content-Type", "application/zip")
 	req.Header.Set("X-Upload-Token", token)
 
-	resp, err := http.DefaultClient.Do(req)
+	uploadClient := &http.Client{Timeout: 60 * time.Second}
+	resp, err := uploadClient.Do(req)
 	if err != nil {
 		return err
 	}
