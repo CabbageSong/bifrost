@@ -15,7 +15,7 @@
   "host_id": "<compressed P-256 public key hex>",
   "bundle_sha256": "<64-char lowercase hex>",
   "timestamp": 1733200000,
-  "signature": "<ECDSA ASN.1/DER signature base64url>"
+  "signature": "<ECDSA ASN.1/DER signature unpadded base64url>"
 }
 ```
 签名原文固定为：`bundle_sha256 + "|" + strconv.FormatInt(timestamp, 10)`，使用 SHA-256 摘要与 P-256 私钥签名。

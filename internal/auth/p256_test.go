@@ -1,7 +1,13 @@
 package auth
 
 import (
+	"crypto/elliptic"
+	"encoding/asn1"
+	"encoding/base64"
 	"errors"
+	"math"
+	"math/big"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,6 +48,22 @@ func TestKeyGenSignAndVerify(t *testing.T) {
 		t.Fatalf("expected ErrTimestampExpired, got %v", err)
 	}
 
+	// Extreme timestamps that would overflow int64 nanoseconds must also fail with ErrTimestampExpired.
+	for _, extremeTS := range []int64{
+		math.MinInt64,
+		math.MaxInt64,
+		now.Unix() + 10_000_000_000,
+		now.Unix() - 10_000_000_000,
+	} {
+		badSig, err := SignRegistration(key, sha, extremeTS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyRegistration(hostID, sha, extremeTS, badSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrTimestampExpired) {
+			t.Fatalf("timestamp %d expected ErrTimestampExpired, got %v", extremeTS, err)
+		}
+	}
+
 	// Tampered sha must fail.
 	if err := VerifyRegistration(hostID, "0000"+sha[4:], now.Unix(), sig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
@@ -68,6 +90,13 @@ func TestSaveAndLoadPrivateKeyPEM(t *testing.T) {
 	}
 	if err := SavePrivateKeyPEM(keyPath, orig); err != nil {
 		t.Fatalf("SavePrivateKeyPEM failed: %v", err)
+	}
+	st, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %o", st.Mode().Perm())
 	}
 
 	loaded, err := LoadPrivateKeyPEM(keyPath)
@@ -101,6 +130,21 @@ func TestReplayCacheRejectsDuplicateAndAllowsFreshSignature(t *testing.T) {
 	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), sig1, now.Add(10*time.Second), DefaultMaxClockSkew); !errors.Is(err, ErrReplayDetected) {
 		t.Fatalf("expected ErrReplayDetected, got %v", err)
 	}
+
+	// ECDSA S-malleability twin (R, N-S) must also be rejected as replay.
+	rawSig, _ := base64.RawURLEncoding.DecodeString(sig1)
+	var parsed ecdsaSignature
+	_, _ = asn1.Unmarshal(rawSig, &parsed)
+	malleableS := new(big.Int).Sub(elliptic.P256().Params().N, parsed.S)
+	malleableDER, _ := asn1.Marshal(ecdsaSignature{R: parsed.R, S: malleableS})
+	malleableSig := base64.RawURLEncoding.EncodeToString(malleableDER)
+	if err := VerifyRegistration(hostID, sha, now.Unix(), malleableSig, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("malleable twin should be mathematically valid ECDSA, got %v", err)
+	}
+	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), malleableSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("expected ErrReplayDetected for malleable twin, got %v", err)
+	}
+
 	// Fresh signature signed at the exact same unix second must succeed (distinct ECDSA nonce).
 	sig2, err := SignRegistration(key, sha, now.Unix())
 	if err != nil {
@@ -108,5 +152,14 @@ func TestReplayCacheRejectsDuplicateAndAllowsFreshSignature(t *testing.T) {
 	}
 	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), sig2, now, DefaultMaxClockSkew); err != nil {
 		t.Fatalf("expected fresh same-second signature to pass, got %v", err)
+	}
+
+	// Bounded capacity eviction must not panic or block when cache is full.
+	smallRC := NewReplayCache(2)
+	for i := 0; i < 5; i++ {
+		s, _ := SignRegistration(key, sha, now.Unix())
+		if err := smallRC.CheckAndRecord(hostID, sha, now.Unix(), s, now, DefaultMaxClockSkew); err != nil {
+			t.Fatalf("bounded cache insert %d failed: %v", i, err)
+		}
 	}
 }

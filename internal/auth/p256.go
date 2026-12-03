@@ -12,10 +12,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,7 +38,7 @@ func GenerateKey() (*ecdsa.PrivateKey, error) {
 	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
 
-// SavePrivateKeyPEM writes a P-256 private key to disk in PEM format with 0600 permissions.
+// SavePrivateKeyPEM atomically writes a P-256 private key to disk in PEM format with 0600 permissions.
 func SavePrivateKeyPEM(path string, key *ecdsa.PrivateKey) error {
 	if key == nil {
 		return errors.New("nil private key")
@@ -50,7 +51,40 @@ func SavePrivateKeyPEM(path string, key *ecdsa.PrivateKey) error {
 		Type:  "EC PRIVATE KEY",
 		Bytes: der,
 	}
-	return os.WriteFile(path, pem.EncodeToMemory(block), 0o600)
+	encoded := pem.EncodeToMemory(block)
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create key parent dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".key-*")
+	if err != nil {
+		return fmt.Errorf("create temp key file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp key file: %w", err)
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp key file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp key file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("commit key file: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 // LoadPrivateKeyPEM reads a P-256 private key from a PEM file.
@@ -115,13 +149,26 @@ func SignRegistration(priv *ecdsa.PrivateKey, bundleSHA256 string, timestamp int
 	return base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// VerifyRegistration checks clock skew and verifies the P-256 ECDSA signature.
+// VerifyRegistration checks clock skew without integer overflow and verifies the P-256 ECDSA signature.
 func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
 	if maxSkew <= 0 {
 		maxSkew = DefaultMaxClockSkew
 	}
-	skew := time.Duration(math.Abs(float64(now.Unix()-timestamp))) * time.Second
-	if skew > maxSkew {
+	const maxAllowedSkew = 24 * time.Hour
+	if maxSkew > maxAllowedSkew {
+		maxSkew = maxAllowedSkew
+	}
+
+	nowSec := now.Unix()
+	maxSkewSec := int64(maxSkew/time.Second) + 1
+	if timestamp < nowSec-maxSkewSec || timestamp > nowSec+maxSkewSec {
+		return ErrTimestampExpired
+	}
+	diffSec := nowSec - timestamp
+	if diffSec < 0 {
+		diffSec = -diffSec
+	}
+	if time.Duration(diffSec)*time.Second > maxSkew {
 		return ErrTimestampExpired
 	}
 
@@ -130,7 +177,7 @@ func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature 
 		return err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(signature)
+	sigBytes, err := decodeSignatureBase64URL(signature)
 	if err != nil {
 		return ErrInvalidSignature
 	}
@@ -140,6 +187,14 @@ func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature 
 		return ErrInvalidSignature
 	}
 	return nil
+}
+
+func decodeSignatureBase64URL(sig string) ([]byte, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(sig), "=")
+	if trimmed == "" {
+		return nil, ErrInvalidSignature
+	}
+	return base64.RawURLEncoding.DecodeString(trimmed)
 }
 
 type ecdsaSignature struct {
@@ -220,7 +275,7 @@ func (rc *ReplayCache) CheckAndRecord(hostID, bundleSHA256 string, timestamp int
 }
 
 func canonicalSignatureFingerprint(hostID, bundleSHA256 string, timestamp int64, signature string) ([32]byte, error) {
-	sigBytes, err := base64.RawURLEncoding.DecodeString(signature)
+	sigBytes, err := decodeSignatureBase64URL(signature)
 	if err != nil {
 		return [32]byte{}, err
 	}
