@@ -16,12 +16,16 @@ import (
 	"github.com/p2p-web/p2p-web/internal/ws"
 )
 
-const DefaultClientSendQueueSize = 32
+const (
+	DefaultClientSendQueueSize = 32
+	DefaultMaxClientsPerRoom   = 64
+)
 
 var (
 	ErrRoomNotFound       = errors.New("room not found")
 	ErrHostNotBound       = errors.New("host_id is not bound to any room")
 	ErrRoomOffline        = errors.New("room is offline")
+	ErrRoomFull           = errors.New("room signaling client limit reached")
 	ErrInvalidUploadToken = errors.New("invalid or expired upload token")
 	ErrHostDisconnected   = errors.New("host signaling connection closed before activation")
 )
@@ -54,12 +58,13 @@ type PendingUpload struct {
 
 // Manager maintains static room bindings, active rooms, and pending uploads.
 type Manager struct {
-	mu             sync.RWMutex
-	roomToHost     map[string]string
-	hostToRoom     map[string]string
-	onlineRooms    map[string]*OnlineRoom
-	uploadTokens   map[string]*PendingUpload
-	connectedHosts map[*ws.Conn]struct{}
+	mu                sync.RWMutex
+	roomToHost        map[string]string
+	hostToRoom        map[string]string
+	onlineRooms       map[string]*OnlineRoom
+	uploadTokens      map[string]*PendingUpload
+	connectedHosts    map[*ws.Conn]struct{}
+	maxClientsPerRoom int
 }
 
 // NewManager constructs a room Manager from a room_id -> host_id map.
@@ -84,12 +89,24 @@ func NewManager(bindings map[string]string) (*Manager, error) {
 	}
 
 	return &Manager{
-		roomToHost:     roomToHost,
-		hostToRoom:     hostToRoom,
-		onlineRooms:    make(map[string]*OnlineRoom),
-		uploadTokens:   make(map[string]*PendingUpload),
-		connectedHosts: make(map[*ws.Conn]struct{}),
+		roomToHost:        roomToHost,
+		hostToRoom:        hostToRoom,
+		onlineRooms:       make(map[string]*OnlineRoom),
+		uploadTokens:      make(map[string]*PendingUpload),
+		connectedHosts:    make(map[*ws.Conn]struct{}),
+		maxClientsPerRoom: DefaultMaxClientsPerRoom,
 	}, nil
+}
+
+// SetMaxClientsPerRoom configures the maximum concurrent signaling clients per room.
+func (m *Manager) SetMaxClientsPerRoom(limit int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 {
+		m.maxClientsPerRoom = DefaultMaxClientsPerRoom
+		return
+	}
+	m.maxClientsPerRoom = limit
 }
 
 // LoadManagerFromFile reads a JSON object {"room_id": "host_id"} and constructs a Manager.
@@ -255,6 +272,9 @@ func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *Clie
 	r, ok := m.onlineRooms[roomID]
 	if !ok {
 		return nil, nil, ErrRoomOffline
+	}
+	if m.maxClientsPerRoom > 0 && len(r.Clients) >= m.maxClientsPerRoom {
+		return nil, nil, ErrRoomFull
 	}
 
 	clientID := "c_" + randomHex(8)

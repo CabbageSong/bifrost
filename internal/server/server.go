@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -248,6 +249,11 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, roomID string) {
+	if !isAllowedClientOrigin(r, roomID, s.cfg.BaseDomain) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
 		return
@@ -259,8 +265,11 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 	sess, hostConn, err := s.rooms.RegisterClient(roomID, conn)
 	if err != nil {
 		code := protocol.ErrCodeRoomOffline
-		if errors.Is(err, room.ErrRoomNotFound) {
+		switch {
+		case errors.Is(err, room.ErrRoomNotFound):
 			code = protocol.ErrCodeRoomNotFound
+		case errors.Is(err, room.ErrRoomFull):
+			code = protocol.ErrCodeRoomFull
 		}
 		_ = sendWSError(conn, code, err.Error())
 		return
@@ -409,6 +418,23 @@ func extractRoomID(hostHeader, baseDomain string) (string, bool) {
 		return "", false
 	}
 	return sub, true
+}
+
+func isAllowedClientOrigin(r *http.Request, roomID, baseDomain string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	expectedHost := roomID + "." + baseDomain
+	return strings.EqualFold(u.Hostname(), expectedHost)
 }
 
 var staticAssetExts = map[string]struct{}{

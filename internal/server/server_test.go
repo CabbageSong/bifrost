@@ -412,3 +412,87 @@ func TestDisconnectedHostBeforeUploadDoesNotLeaveZombieRoom(t *testing.T) {
 		t.Fatalf("expected room to stay offline, got %v", err)
 	}
 }
+
+func TestClientSignalOriginValidationAndQuota(t *testing.T) {
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("quota"), 0o644)
+	zipBytes, bundleSHA, _ := bundle.PackDir(webDir)
+
+	rooms, _ := room.NewManager(map[string]string{"demo": hostID})
+	rooms.SetMaxClientsPerRoom(2)
+	store, _ := bundle.NewStore(t.TempDir())
+	_ = store.Put(bundleSHA, bytes.NewReader(zipBytes))
+
+	srv := New(Config{
+		BaseDomain: "example.com",
+		Logger:     log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostConn.Close()
+	now := time.Now().Unix()
+	sig, _ := auth.SignRegistration(hostKey, bundleSHA, now)
+	_ = hostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now,
+		Signature:    sig,
+	})
+	var reg protocol.Message
+	_ = hostConn.ReadJSON(&reg)
+
+	// 1. Cross-origin WebSocket upgrade must be rejected with 403.
+	evilHeaders := http.Header{
+		"Host":   []string{"demo.example.com"},
+		"Origin": []string{"https://evil.attacker.example"},
+	}
+	if _, err := ws.Dial(context.Background(), wsBase+PathClientSignal, evilHeaders); err == nil {
+		t.Fatal("expected cross-origin client signal connection to be rejected")
+	}
+
+	// 2. Same-subdomain Origin must succeed up to room quota (2).
+	goodHeaders := http.Header{
+		"Host":   []string{"demo.example.com"},
+		"Origin": []string{"https://demo.example.com"},
+	}
+	c1, err := ws.Dial(context.Background(), wsBase+PathClientSignal, goodHeaders)
+	if err != nil {
+		t.Fatalf("c1 dial failed: %v", err)
+	}
+	defer c1.Close()
+	var m1 protocol.Message
+	if err := c1.ReadJSON(&m1); err != nil || m1.Type != protocol.TypeReady {
+		t.Fatalf("c1 expected ready, got %+v (err=%v)", m1, err)
+	}
+
+	c2, err := ws.Dial(context.Background(), wsBase+PathClientSignal, goodHeaders)
+	if err != nil {
+		t.Fatalf("c2 dial failed: %v", err)
+	}
+	defer c2.Close()
+	var m2 protocol.Message
+	if err := c2.ReadJSON(&m2); err != nil || m2.Type != protocol.TypeReady {
+		t.Fatalf("c2 expected ready, got %+v (err=%v)", m2, err)
+	}
+
+	// 3. Third concurrent client exceeds quota -> must receive ROOM_FULL error.
+	c3, err := ws.Dial(context.Background(), wsBase+PathClientSignal, goodHeaders)
+	if err != nil {
+		t.Fatalf("c3 dial failed: %v", err)
+	}
+	defer c3.Close()
+	var m3 protocol.Message
+	if err := c3.ReadJSON(&m3); err != nil || m3.Type != protocol.TypeError || m3.Code != protocol.ErrCodeRoomFull {
+		t.Fatalf("c3 expected ROOM_FULL error, got %+v (err=%v)", m3, err)
+	}
+}

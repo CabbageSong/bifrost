@@ -21,6 +21,7 @@ const (
 	ErrCodeHostNotBound     = "HOST_NOT_BOUND"
 	ErrCodeRoomOffline      = "ROOM_OFFLINE"
 	ErrCodeRoomNotFound     = "ROOM_NOT_FOUND"
+	ErrCodeRoomFull         = "ROOM_FULL"
 	ErrCodeUploadFailed     = "UPLOAD_FAILED"
 )
 
