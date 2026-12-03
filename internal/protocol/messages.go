@@ -18,6 +18,7 @@ const (
 	ErrCodeInvalidMessage   = "INVALID_MESSAGE"
 	ErrCodeInvalidSignature = "INVALID_SIGNATURE"
 	ErrCodeTimestampExpired = "TIMESTAMP_EXPIRED"
+	ErrCodeReplayDetected   = "REPLAY_DETECTED"
 	ErrCodeHostNotBound     = "HOST_NOT_BOUND"
 	ErrCodeRoomOffline      = "ROOM_OFFLINE"
 	ErrCodeRoomNotFound     = "ROOM_NOT_FOUND"

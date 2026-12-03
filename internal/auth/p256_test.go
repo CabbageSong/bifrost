@@ -78,3 +78,35 @@ func TestSaveAndLoadPrivateKeyPEM(t *testing.T) {
 		t.Fatalf("loaded key does not match original key")
 	}
 }
+
+func TestReplayCacheRejectsDuplicateAndAllowsFreshSignature(t *testing.T) {
+	key, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := EncodeHostID(&key.PublicKey)
+	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	now := time.Unix(1733200000, 0)
+
+	sig1, err := SignRegistration(key, sha, now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := NewReplayCache(16)
+
+	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), sig1, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("first CheckAndRecord expected nil, got %v", err)
+	}
+	// Exact replay within window must be rejected.
+	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), sig1, now.Add(10*time.Second), DefaultMaxClockSkew); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("expected ErrReplayDetected, got %v", err)
+	}
+	// Fresh signature signed at the exact same unix second must succeed (distinct ECDSA nonce).
+	sig2, err := SignRegistration(key, sha, now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.CheckAndRecord(hostID, sha, now.Unix(), sig2, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("expected fresh same-second signature to pass, got %v", err)
+	}
+}

@@ -496,3 +496,57 @@ func TestClientSignalOriginValidationAndQuota(t *testing.T) {
 		t.Fatalf("c3 expected ROOM_FULL error, got %+v (err=%v)", m3, err)
 	}
 }
+
+func TestServerRejectsReplayedRegistrationPacket(t *testing.T) {
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("replay"), 0o644)
+	zipBytes, bundleSHA, _ := bundle.PackDir(webDir)
+
+	rooms, _ := room.NewManager(map[string]string{"demo": hostID})
+	store, _ := bundle.NewStore(t.TempDir())
+	_ = store.Put(bundleSHA, bytes.NewReader(zipBytes))
+
+	srv := New(Config{
+		BaseDomain: "example.com",
+		Logger:     log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	now := time.Now().Unix()
+	sig, _ := auth.SignRegistration(hostKey, bundleSHA, now)
+	regPacket := protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now,
+		Signature:    sig,
+	}
+
+	c1, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	_ = c1.WriteJSON(regPacket)
+	var r1 protocol.Message
+	if err := c1.ReadJSON(&r1); err != nil || r1.Type != protocol.TypeRegistered {
+		t.Fatalf("expected c1 registered, got %+v (err=%v)", r1, err)
+	}
+
+	// Replaying the exact captured registration message must be rejected without displacing c1.
+	attacker, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attacker.Close()
+	_ = attacker.WriteJSON(regPacket)
+	var r2 protocol.Message
+	if err := attacker.ReadJSON(&r2); err != nil || r2.Type != protocol.TypeError || r2.Code != protocol.ErrCodeReplayDetected {
+		t.Fatalf("expected REPLAY_DETECTED, got %+v (err=%v)", r2, err)
+	}
+}

@@ -6,23 +6,30 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
-const DefaultMaxClockSkew = 60 * time.Second
+const (
+	DefaultMaxClockSkew       = 60 * time.Second
+	defaultMaxReplayCacheSize = 16384
+)
 
 var (
 	ErrInvalidHostID    = errors.New("invalid host_id")
 	ErrTimestampExpired = errors.New("registration timestamp outside allowed window")
 	ErrInvalidSignature = errors.New("invalid signature")
+	ErrReplayDetected   = errors.New("registration signature replay detected")
 )
 
 // GenerateKey creates a new ECDSA P-256 private key.
@@ -133,4 +140,118 @@ func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature 
 		return ErrInvalidSignature
 	}
 	return nil
+}
+
+type ecdsaSignature struct {
+	R, S *big.Int
+}
+
+// ReplayCache tracks verified registration signatures within the allowed clock-skew window
+// to prevent replay attacks (including ECDSA S-malleability variants).
+type ReplayCache struct {
+	mu         sync.Mutex
+	seen       map[[32]byte]time.Time
+	maxEntries int
+}
+
+// NewReplayCache creates a bounded concurrency-safe replay cache.
+func NewReplayCache(maxEntries int) *ReplayCache {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxReplayCacheSize
+	}
+	return &ReplayCache{
+		seen:       make(map[[32]byte]time.Time),
+		maxEntries: maxEntries,
+	}
+}
+
+// CheckAndRecord returns ErrReplayDetected if the signature (or its malleable twin) was already
+// used within its validity window; otherwise it records the canonical fingerprint.
+func (rc *ReplayCache) CheckAndRecord(hostID, bundleSHA256 string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	if rc == nil {
+		return nil
+	}
+	if maxSkew <= 0 {
+		maxSkew = DefaultMaxClockSkew
+	}
+	fp, err := canonicalSignatureFingerprint(hostID, bundleSHA256, timestamp, signature)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	// A timestamp valid within [ts - maxSkew, ts + maxSkew] can remain valid up to ts + maxSkew,
+	// which is at most now + 2*maxSkew when accepted at the earliest edge.
+	expiresAt := now.Add(2*maxSkew + time.Second)
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if exp, exists := rc.seen[fp]; exists && now.Before(exp) {
+		return ErrReplayDetected
+	}
+
+	// Prune expired entries when needed or periodically when approaching capacity.
+	if len(rc.seen) >= rc.maxEntries {
+		for k, exp := range rc.seen {
+			if !now.Before(exp) {
+				delete(rc.seen, k)
+			}
+		}
+		if len(rc.seen) >= rc.maxEntries {
+			// Evict oldest expiring entry to bound memory usage.
+			var oldestKey [32]byte
+			var oldestExp time.Time
+			first := true
+			for k, exp := range rc.seen {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if !first {
+				delete(rc.seen, oldestKey)
+			}
+		}
+	}
+
+	rc.seen[fp] = expiresAt
+	return nil
+}
+
+func canonicalSignatureFingerprint(hostID, bundleSHA256 string, timestamp int64, signature string) ([32]byte, error) {
+	sigBytes, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	var parsed ecdsaSignature
+	rest, err := asn1.Unmarshal(sigBytes, &parsed)
+	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
+		return [32]byte{}, ErrInvalidSignature
+	}
+
+	order := elliptic.P256().Params().N
+	if parsed.R.Sign() <= 0 || parsed.S.Sign() <= 0 || parsed.R.Cmp(order) >= 0 || parsed.S.Cmp(order) >= 0 {
+		return [32]byte{}, ErrInvalidSignature
+	}
+	halfOrder := new(big.Int).Rsh(order, 1)
+	canonS := new(big.Int).Set(parsed.S)
+	if canonS.Cmp(halfOrder) > 0 {
+		canonS.Sub(order, canonS)
+	}
+
+	h := sha256.New()
+	h.Write([]byte(hostID))
+	h.Write([]byte{'|'})
+	h.Write([]byte(bundleSHA256))
+	h.Write([]byte{'|'})
+	h.Write([]byte(strconv.FormatInt(timestamp, 10)))
+	h.Write([]byte{'|'})
+	var buf [32]byte
+	h.Write(parsed.R.FillBytes(buf[:]))
+	h.Write(canonS.FillBytes(buf[:]))
+
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
 }

@@ -54,7 +54,7 @@ flowchart LR
    * Host 使用 P-256 私钥对 `sha256 + "|" + unix_timestamp` 进行 ECDSA 签名。
    * Host 通过 WebSocket 连接 Server（`/_p2p/host/register`），发送 `host_id`、`sha256`、`timestamp` 与 `signature`。
 4. Server 校验流程：
-   * 校验 `timestamp` 与当前服务器时间差在允许窗口内（默认 `±60s`），防止重放攻击。
+   * 校验 `timestamp` 与当前服务器时间差在允许窗口内（默认 `±60s`），并通过窗口内签名去重缓存拦截重复重放的注册报文。
    * 根据 `host_id` 查询绑定表获取对应的 `room_id`，并使用 `host_id` 公钥验签。
    * 查询本地按 `sha256` 索引的静态包缓存（CAS）：
      * **命中**：直接将 `room_id` 指向该 `sha256` 并置为 `ONLINE`，回复 `REGISTERED`。

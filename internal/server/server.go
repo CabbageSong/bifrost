@@ -41,10 +41,11 @@ type Config struct {
 
 // Server handles wildcard-subdomain static hosting, host registration, and WebRTC signaling relay.
 type Server struct {
-	cfg   Config
-	rooms *room.Manager
-	store *bundle.Store
-	log   *log.Logger
+	cfg     Config
+	rooms   *room.Manager
+	store   *bundle.Store
+	replays *auth.ReplayCache
+	log     *log.Logger
 }
 
 // New creates a configured Server instance.
@@ -70,10 +71,11 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 		logger = log.New(os.Stdout, "[server] ", log.LstdFlags)
 	}
 	return &Server{
-		cfg:   cfg,
-		rooms: rooms,
-		store: store,
-		log:   logger,
+		cfg:     cfg,
+		rooms:   rooms,
+		store:   store,
+		replays: auth.NewReplayCache(0),
+		log:     logger,
 	}
 }
 
@@ -147,12 +149,17 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := auth.VerifyRegistration(hostID, bundleSHA, msg.Timestamp, msg.Signature, time.Now(), s.cfg.MaxAuthSkew); err != nil {
+	now := time.Now()
+	if err := auth.VerifyRegistration(hostID, bundleSHA, msg.Timestamp, msg.Signature, now, s.cfg.MaxAuthSkew); err != nil {
 		code := protocol.ErrCodeInvalidSignature
 		if errors.Is(err, auth.ErrTimestampExpired) {
 			code = protocol.ErrCodeTimestampExpired
 		}
 		_ = sendWSError(conn, code, err.Error())
+		return
+	}
+	if err := s.replays.CheckAndRecord(hostID, bundleSHA, msg.Timestamp, msg.Signature, now, s.cfg.MaxAuthSkew); err != nil {
+		_ = sendWSError(conn, protocol.ErrCodeReplayDetected, err.Error())
 		return
 	}
 
