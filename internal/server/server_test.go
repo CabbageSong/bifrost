@@ -556,3 +556,97 @@ func TestServerRejectsReplayedRegistrationPacket(t *testing.T) {
 		t.Fatalf("expected REPLAY_DETECTED, got %+v (err=%v)", r2, err)
 	}
 }
+
+func TestReservedPathCanonicalizationAndRollbackETag(t *testing.T) {
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	dirV1 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirV1, "index.html"), []byte("version-1"), 0o644)
+	zipV1, shaV1, _ := bundle.PackDir(dirV1)
+
+	dirV2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirV2, "index.html"), []byte("version-2"), 0o644)
+	zipV2, shaV2, _ := bundle.PackDir(dirV2)
+
+	rooms, _ := room.NewManager(map[string]string{"demo": hostID})
+	store, _ := bundle.NewStore(t.TempDir())
+	_ = store.Put(shaV1, bytes.NewReader(zipV1))
+	_ = store.Put(shaV2, bytes.NewReader(zipV2))
+
+	srv := New(Config{
+		BaseDomain:  "example.com",
+		AuthTimeout: 80 * time.Millisecond,
+		Logger:      log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	rooms.ActivateRoom("demo", hostID, shaV2, nil)
+
+	// 1. Unclean /_p2p paths must NOT fall back to SPA index.html (must 404).
+	for _, p := range []string{"/_p2p", "/_p2p/unknown", "//_p2p/unknown", "/a/../_p2p/unknown"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+p, nil)
+		req.Host = "demo.example.com"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s expected 404, got %d", p, resp.StatusCode)
+		}
+	}
+
+	// 2. Fetch V2 -> get ETag -> rollback room to older cached V1 -> conditional GET must return 200 (not stale 304).
+	reqV2, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	reqV2.Host = "demo.example.com"
+	respV2, err := http.DefaultClient.Do(reqV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etagV2 := respV2.Header.Get("ETag")
+	_ = respV2.Body.Close()
+	if etagV2 == "" {
+		t.Fatal("expected non-empty ETag header")
+	}
+
+	// Same version with If-None-Match must return 304.
+	reqSame, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	reqSame.Host = "demo.example.com"
+	reqSame.Header.Set("If-None-Match", etagV2)
+	respSame, _ := http.DefaultClient.Do(reqSame)
+	_ = respSame.Body.Close()
+	if respSame.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 on matching ETag, got %d", respSame.StatusCode)
+	}
+
+	// Rollback to V1 and send If-Modified-Since in the future + old ETag -> must return 200 "version-1".
+	rooms.ActivateRoom("demo", hostID, shaV1, nil)
+	reqRollback, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	reqRollback.Host = "demo.example.com"
+	reqRollback.Header.Set("If-None-Match", etagV2)
+	reqRollback.Header.Set("If-Modified-Since", time.Now().Add(24*time.Hour).UTC().Format(http.TimeFormat))
+	respRollback, err := http.DefaultClient.Do(reqRollback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyRollback, _ := io.ReadAll(respRollback.Body)
+	_ = respRollback.Body.Close()
+	if respRollback.StatusCode != http.StatusOK || string(bodyRollback) != "version-1" {
+		t.Fatalf("expected 200 version-1 after rollback, got %d %q", respRollback.StatusCode, string(bodyRollback))
+	}
+
+	// 3. Unauthenticated host connection sending Pings without registering must be closed by AuthTimeout.
+	idleConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idleConn.Close()
+	_ = idleConn.WritePing([]byte("keepalive-attempt"))
+	var msg protocol.Message
+	if err := idleConn.ReadJSON(&msg); err == nil {
+		t.Fatalf("expected unauthenticated host connection to be closed on AuthTimeout, got %+v", msg)
+	}
+}

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -32,7 +33,9 @@ type Config struct {
 	BaseDomain     string
 	ICEServers     []protocol.ICEServer
 	MaxAuthSkew    time.Duration
+	AuthTimeout    time.Duration
 	UploadTokenTTL time.Duration
+	UploadTimeout  time.Duration
 	PingInterval   time.Duration
 	PongTimeout    time.Duration
 	WriteTimeout   time.Duration
@@ -54,8 +57,14 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	if cfg.MaxAuthSkew <= 0 {
 		cfg.MaxAuthSkew = auth.DefaultMaxClockSkew
 	}
+	if cfg.AuthTimeout <= 0 {
+		cfg.AuthTimeout = 10 * time.Second
+	}
 	if cfg.UploadTokenTTL <= 0 {
 		cfg.UploadTokenTTL = 5 * time.Minute
+	}
+	if cfg.UploadTimeout <= 0 {
+		cfg.UploadTimeout = 60 * time.Second
 	}
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = 20 * time.Second
@@ -81,7 +90,9 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 
 // ServeHTTP dispatches system endpoints, client signaling, and subdomain static/SPA files.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
+	cleanPath := path.Clean("/" + r.URL.Path)
+
+	switch cleanPath {
 	case PathHealth:
 		s.handleHealth(w, r)
 		return
@@ -99,20 +110,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == PathClientSignal {
+	if cleanPath == PathClientSignal {
 		s.handleClientSignal(w, r, roomID)
 		return
 	}
 
-	if strings.HasPrefix(r.URL.Path, "/_p2p/") {
+	if cleanPath == "/_p2p" || strings.HasPrefix(cleanPath, "/_p2p/") {
 		http.NotFound(w, r)
 		return
 	}
 
-	s.handleStatic(w, r, roomID)
+	s.handleStatic(w, r, roomID, cleanPath)
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -124,14 +139,21 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	stopKeepalive := s.startKeepalive(conn)
-	defer stopKeepalive()
+	conn.SetWriteTimeout(s.cfg.WriteTimeout)
+
+	// Enforce a strict wall-clock deadline for initial registration/authentication
+	// that cannot be extended by Ping/Pong control frames.
+	authTimer := time.AfterFunc(s.cfg.AuthTimeout, func() {
+		_ = conn.Close()
+	})
 
 	var msg protocol.Message
 	if err := conn.ReadJSON(&msg); err != nil {
+		authTimer.Stop()
 		return
 	}
 	if msg.Type != protocol.TypeRegister {
+		authTimer.Stop()
 		_ = sendWSError(conn, protocol.ErrCodeInvalidMessage, "expected register message")
 		return
 	}
@@ -139,18 +161,21 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 	hostID := strings.ToLower(strings.TrimSpace(msg.HostID))
 	bundleSHA := strings.ToLower(strings.TrimSpace(msg.BundleSHA256))
 	if !bundle.IsValidSHA256(bundleSHA) {
+		authTimer.Stop()
 		_ = sendWSError(conn, protocol.ErrCodeInvalidMessage, "invalid bundle_sha256")
 		return
 	}
 
 	roomID, err := s.rooms.LookupRoomByHostID(hostID)
 	if err != nil {
+		authTimer.Stop()
 		_ = sendWSError(conn, protocol.ErrCodeHostNotBound, "host_id is not bound to any room")
 		return
 	}
 
 	now := time.Now()
 	if err := auth.VerifyRegistration(hostID, bundleSHA, msg.Timestamp, msg.Signature, now, s.cfg.MaxAuthSkew); err != nil {
+		authTimer.Stop()
 		code := protocol.ErrCodeInvalidSignature
 		if errors.Is(err, auth.ErrTimestampExpired) {
 			code = protocol.ErrCodeTimestampExpired
@@ -159,11 +184,18 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.replays.CheckAndRecord(hostID, bundleSHA, msg.Timestamp, msg.Signature, now, s.cfg.MaxAuthSkew); err != nil {
+		authTimer.Stop()
 		_ = sendWSError(conn, protocol.ErrCodeReplayDetected, err.Error())
 		return
 	}
+	if !authTimer.Stop() {
+		return
+	}
 
-	s.rooms.TrackHostConn(conn)
+	stopKeepalive := s.startKeepalive(conn)
+	defer stopKeepalive()
+
+	s.rooms.ClaimRoom(roomID, conn)
 	defer s.rooms.DeactivateRoom(roomID, conn)
 
 	if s.store.Has(bundleSHA) {
@@ -188,19 +220,29 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Relay signaling messages from Host to targeted Client.
+	// Relay whitelisted signaling messages from active Host to targeted Client.
 	for {
 		var in protocol.Message
 		if err := conn.ReadJSON(&in); err != nil {
 			s.log.Printf("room %q host disconnected: %v", roomID, err)
 			return
 		}
+		if in.ClientID == "" {
+			continue
+		}
 		switch in.Type {
-		case protocol.TypeAnswer, protocol.TypeICECandidate:
-			if in.ClientID == "" {
-				continue
-			}
-			s.rooms.SendToClient(roomID, in.ClientID, in)
+		case protocol.TypeAnswer:
+			s.rooms.SendToClient(roomID, conn, in.ClientID, protocol.Message{
+				Type:     protocol.TypeAnswer,
+				ClientID: in.ClientID,
+				SDP:      in.SDP,
+			})
+		case protocol.TypeICECandidate:
+			s.rooms.SendToClient(roomID, conn, in.ClientID, protocol.Message{
+				Type:      protocol.TypeICECandidate,
+				ClientID:  in.ClientID,
+				Candidate: in.Candidate,
+			})
 		}
 	}
 }
@@ -210,6 +252,9 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(s.cfg.UploadTimeout))
 
 	token := strings.TrimSpace(r.Header.Get("X-Upload-Token"))
 	if token == "" {
@@ -227,6 +272,7 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		s.log.Printf("room %q bundle upload failed: %v", pending.RoomID, err)
 		if pending.HostConn != nil {
 			_ = sendWSError(pending.HostConn, protocol.ErrCodeUploadFailed, err.Error())
+			_ = pending.HostConn.Close()
 		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -322,17 +368,31 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 		if err := conn.ReadJSON(&in); err != nil {
 			return
 		}
+		var out protocol.Message
 		switch in.Type {
-		case protocol.TypeOffer, protocol.TypeICECandidate:
-			in.ClientID = clientID
-			if err := hostConn.WriteJSON(in); err != nil {
-				return
+		case protocol.TypeOffer:
+			out = protocol.Message{
+				Type:     protocol.TypeOffer,
+				ClientID: clientID,
+				SDP:      in.SDP,
 			}
+		case protocol.TypeICECandidate:
+			out = protocol.Message{
+				Type:      protocol.TypeICECandidate,
+				ClientID:  clientID,
+				Candidate: in.Candidate,
+			}
+		default:
+			continue
+		}
+		if err := hostConn.WriteJSON(out); err != nil {
+			_ = hostConn.Close()
+			return
 		}
 	}
 }
 
-func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID string) {
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cleanURLPath string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -354,12 +414,11 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 		return
 	}
 
-	cleanURLPath := path.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(cleanURLPath, "/")
 
 	// Serve index.html directly for root path.
 	if rel == "" {
-		serveIndexHTML(w, r, bundleDir)
+		serveIndexHTML(w, r, bundleDir, sha)
 		return
 	}
 
@@ -371,7 +430,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 
 	st, err := os.Stat(targetPath)
 	if err == nil && !st.IsDir() {
-		serveStaticFile(w, r, targetPath, path.Base(cleanURLPath) == "index.html")
+		serveStaticFile(w, r, targetPath, bundleETag(sha, rel), path.Base(cleanURLPath) == "index.html")
 		return
 	}
 
@@ -379,7 +438,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 	if err == nil && st.IsDir() {
 		dirIdx := filepath.Join(targetPath, "index.html")
 		if idxStat, idxErr := os.Stat(dirIdx); idxErr == nil && !idxStat.IsDir() {
-			serveStaticFile(w, r, dirIdx, true)
+			serveStaticFile(w, r, dirIdx, bundleETag(sha, rel+"/index.html"), true)
 			return
 		}
 	}
@@ -391,14 +450,22 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID str
 	}
 
 	// SPA fallback to index.html without modifying HTML content.
-	serveIndexHTML(w, r, bundleDir)
+	serveIndexHTML(w, r, bundleDir, sha)
 }
 
-func serveIndexHTML(w http.ResponseWriter, r *http.Request, bundleDir string) {
-	serveStaticFile(w, r, filepath.Join(bundleDir, "index.html"), true)
+func bundleETag(sha, relPath string) string {
+	prefix := sha
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	return fmt.Sprintf(`"%s:%s"`, prefix, relPath)
 }
 
-func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, noCache bool) {
+func serveIndexHTML(w http.ResponseWriter, r *http.Request, bundleDir, sha string) {
+	serveStaticFile(w, r, filepath.Join(bundleDir, "index.html"), bundleETag(sha, "index.html"), true)
+}
+
+func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath, etag string, noCache bool) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		http.NotFound(w, r)
@@ -411,10 +478,15 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, no
 		http.NotFound(w, r)
 		return
 	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 	if noCache {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+	// Pass zero ModTime so conditional requests rely solely on content-addressed ETag,
+	// preventing stale 304 responses during sub-second updates or bundle rollbacks.
+	http.ServeContent(w, r, st.Name(), time.Time{}, f)
 }
 
 func isSubPath(baseDir, targetPath string) bool {

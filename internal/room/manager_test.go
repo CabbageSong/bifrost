@@ -36,6 +36,7 @@ func TestManagerBindingsAndTokens(t *testing.T) {
 	}
 
 	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	mgr.ClaimRoom("demo", nil)
 	tok := mgr.IssueUploadToken("demo", hostID, sha, nil, time.Minute)
 	pending, err := mgr.ConsumeUploadToken(tok)
 	if err != nil {
@@ -95,7 +96,7 @@ func TestDisconnectRevokesUploadTokenAndPreventsZombieActivation(t *testing.T) {
 
 	// Case 1: Host disconnects BEFORE upload token is consumed -> token must be revoked.
 	hostConn1 := &ws.Conn{}
-	mgr.TrackHostConn(hostConn1)
+	mgr.ClaimRoom("demo", hostConn1)
 	tok1 := mgr.IssueUploadToken("demo", hostID, sha, hostConn1, time.Minute)
 	mgr.DeactivateRoom("demo", hostConn1)
 
@@ -105,7 +106,7 @@ func TestDisconnectRevokesUploadTokenAndPreventsZombieActivation(t *testing.T) {
 
 	// Case 2: Host disconnects AFTER token is consumed (mid-upload) -> ActivateUploadedRoom must fail.
 	hostConn2 := &ws.Conn{}
-	mgr.TrackHostConn(hostConn2)
+	mgr.ClaimRoom("demo", hostConn2)
 	tok2 := mgr.IssueUploadToken("demo", hostID, sha, hostConn2, time.Minute)
 	pending, err := mgr.ConsumeUploadToken(tok2)
 	if err != nil {
@@ -118,5 +119,29 @@ func TestDisconnectRevokesUploadTokenAndPreventsZombieActivation(t *testing.T) {
 	}
 	if _, err := mgr.GetBundleSHA("demo"); !errors.Is(err, ErrRoomOffline) {
 		t.Fatalf("room must remain offline, got %v", err)
+	}
+
+	// Case 3: Older slow upload finishes AFTER a newer host session activates -> must NOT overwrite newer session.
+	shaOld := "1111111111111111111111111111111111111111111111111111111111111111"
+	shaNew := "2222222222222222222222222222222222222222222222222222222222222222"
+	oldHost := &ws.Conn{}
+	newHost := &ws.Conn{}
+
+	mgr.ClaimRoom("demo", oldHost)
+	tokOld := mgr.IssueUploadToken("demo", hostID, shaOld, oldHost, time.Minute)
+	pendingOld, err := mgr.ConsumeUploadToken(tokOld)
+	if err != nil {
+		t.Fatalf("ConsumeUploadToken(old) failed: %v", err)
+	}
+
+	// Newer session activates while oldHost is still uploading.
+	mgr.ActivateRoom("demo", hostID, shaNew, newHost)
+
+	if err := mgr.ActivateUploadedRoom(pendingOld); !errors.Is(err, ErrHostDisconnected) {
+		t.Fatalf("expected stale upload activation to fail with ErrHostDisconnected, got %v", err)
+	}
+	gotSHA, err := mgr.GetBundleSHA("demo")
+	if err != nil || gotSHA != shaNew {
+		t.Fatalf("expected active bundle %s, got (%q, %v)", shaNew, gotSHA, err)
 	}
 }

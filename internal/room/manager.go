@@ -63,7 +63,7 @@ type Manager struct {
 	hostToRoom        map[string]string
 	onlineRooms       map[string]*OnlineRoom
 	uploadTokens      map[string]*PendingUpload
-	connectedHosts    map[*ws.Conn]struct{}
+	claimedHosts      map[string]*ws.Conn
 	maxClientsPerRoom int
 }
 
@@ -93,7 +93,7 @@ func NewManager(bindings map[string]string) (*Manager, error) {
 		hostToRoom:        hostToRoom,
 		onlineRooms:       make(map[string]*OnlineRoom),
 		uploadTokens:      make(map[string]*PendingUpload),
-		connectedHosts:    make(map[*ws.Conn]struct{}),
+		claimedHosts:      make(map[string]*ws.Conn),
 		maxClientsPerRoom: DefaultMaxClientsPerRoom,
 	}, nil
 }
@@ -153,44 +153,75 @@ func (m *Manager) LookupRoomByHostID(hostID string) (string, error) {
 func (m *Manager) IsBoundRoom(roomID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, ok := m.roomToHost[strings.ToLower(roomID)]
+	_, ok := m.roomToHost[normalizeRoomID(roomID)]
 	return ok
 }
 
-// TrackHostConn records an authenticated host WebSocket session as live.
-func (m *Manager) TrackHostConn(hostConn *ws.Conn) {
-	if hostConn == nil {
-		return
-	}
+func normalizeRoomID(roomID string) string {
+	return strings.ToLower(strings.TrimSpace(roomID))
+}
+
+// ClaimRoom records hostConn as the latest authenticated session for roomID,
+// displacing any older pending or online host session for the same room.
+func (m *Manager) ClaimRoom(roomID string, hostConn *ws.Conn) {
+	roomID = normalizeRoomID(roomID)
+
 	m.mu.Lock()
-	m.connectedHosts[hostConn] = struct{}{}
+	prevClaim := m.claimedHosts[roomID]
+	m.claimedHosts[roomID] = hostConn
+
+	for tok, pending := range m.uploadTokens {
+		if pending.RoomID == roomID && pending.HostConn != hostConn {
+			delete(m.uploadTokens, tok)
+		}
+	}
+
+	var displacedRoom *OnlineRoom
+	if cur, ok := m.onlineRooms[roomID]; ok && cur.HostConn != hostConn {
+		displacedRoom = cur
+		delete(m.onlineRooms, roomID)
+	}
 	m.mu.Unlock()
+
+	if prevClaim != nil && prevClaim != hostConn {
+		_ = prevClaim.Close()
+	}
+	closeReplacedRoom(displacedRoom, hostConn)
 }
 
 // ActivateRoom marks a room online with the specified bundle SHA-256 and host connection.
-// If an older host connection was active for the same room, it is closed.
+// If an older host connection was active or pending for the same room, it is closed.
 func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn) {
+	roomID = normalizeRoomID(roomID)
+
 	m.mu.Lock()
-	if hostConn != nil {
-		m.connectedHosts[hostConn] = struct{}{}
+	prevClaim := m.claimedHosts[roomID]
+	m.claimedHosts[roomID] = hostConn
+	for tok, pending := range m.uploadTokens {
+		if pending.RoomID == roomID && pending.HostConn != hostConn {
+			delete(m.uploadTokens, tok)
+		}
 	}
 	old := m.assignOnlineRoomLocked(roomID, hostID, bundleSHA256, hostConn)
 	m.mu.Unlock()
 
+	if prevClaim != nil && prevClaim != hostConn {
+		_ = prevClaim.Close()
+	}
 	closeReplacedRoom(old, hostConn)
 }
 
-// ActivateUploadedRoom activates a room after bundle upload only if the originating
-// host WebSocket session is still connected, preventing zombie room activation.
+// ActivateUploadedRoom activates a room after bundle upload only if p.HostConn
+// is still the latest claimed host session for p.RoomID.
 func (m *Manager) ActivateUploadedRoom(p *PendingUpload) error {
+	roomID := normalizeRoomID(p.RoomID)
+
 	m.mu.Lock()
-	if p.HostConn != nil {
-		if _, alive := m.connectedHosts[p.HostConn]; !alive {
-			m.mu.Unlock()
-			return ErrHostDisconnected
-		}
+	if curClaim, ok := m.claimedHosts[roomID]; !ok || curClaim != p.HostConn {
+		m.mu.Unlock()
+		return ErrHostDisconnected
 	}
-	old := m.assignOnlineRoomLocked(p.RoomID, p.HostID, p.BundleSHA256, p.HostConn)
+	old := m.assignOnlineRoomLocked(roomID, p.HostID, p.BundleSHA256, p.HostConn)
 	m.mu.Unlock()
 
 	closeReplacedRoom(old, p.HostConn)
@@ -210,8 +241,13 @@ func (m *Manager) assignOnlineRoomLocked(roomID, hostID, bundleSHA256 string, ho
 }
 
 func closeReplacedRoom(old *OnlineRoom, newHostConn *ws.Conn) {
-	if old != nil && old.HostConn != nil && old.HostConn != newHostConn {
+	if old == nil {
+		return
+	}
+	if old.HostConn != nil && old.HostConn != newHostConn {
 		_ = old.HostConn.Close()
+	}
+	if old.HostConn != newHostConn {
 		for _, c := range old.Clients {
 			_ = c.Conn.Close()
 		}
@@ -219,15 +255,17 @@ func closeReplacedRoom(old *OnlineRoom, newHostConn *ws.Conn) {
 }
 
 // DeactivateRoom marks a room offline if hostConn matches the currently active connection,
-// and revokes any unconsumed upload tokens associated with hostConn.
+// and revokes any unconsumed upload tokens or pending claims associated with hostConn.
 func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
+	roomID = normalizeRoomID(roomID)
+
 	m.mu.Lock()
-	if hostConn != nil {
-		delete(m.connectedHosts, hostConn)
-		for tok, pending := range m.uploadTokens {
-			if pending.HostConn == hostConn {
-				delete(m.uploadTokens, tok)
-			}
+	if m.claimedHosts[roomID] == hostConn {
+		delete(m.claimedHosts, roomID)
+	}
+	for tok, pending := range m.uploadTokens {
+		if pending.HostConn == hostConn && (hostConn != nil || pending.RoomID == roomID) {
+			delete(m.uploadTokens, tok)
 		}
 	}
 	cur, ok := m.onlineRooms[roomID]
@@ -249,6 +287,7 @@ func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
 
 // GetBundleSHA returns the active bundle SHA-256 for an online room.
 func (m *Manager) GetBundleSHA(roomID string) (string, error) {
+	roomID = normalizeRoomID(roomID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if _, bound := m.roomToHost[roomID]; !bound {
@@ -263,6 +302,7 @@ func (m *Manager) GetBundleSHA(roomID string) (string, error) {
 
 // RegisterClient attaches a browser signaling connection to an online room and returns its ClientSession.
 func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *ClientSession, hostConn *ws.Conn, err error) {
+	roomID = normalizeRoomID(roomID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -290,6 +330,7 @@ func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *Clie
 // RemoveClient removes a browser signaling connection from an online room
 // only if clientConn still belongs to the currently active room session.
 func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws.Conn {
+	roomID = normalizeRoomID(roomID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -305,12 +346,13 @@ func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws
 	return r.HostConn
 }
 
-// SendToClient enqueues a signaling message for a client without blocking the caller.
-// If the client's outbound queue is full, the stalled client connection is closed.
-func (m *Manager) SendToClient(roomID, clientID string, msg protocol.Message) bool {
+// SendToClient enqueues a signaling message from senderHost for a client without blocking the caller.
+// It verifies senderHost matches the room's active HostConn, and closes stalled client connections.
+func (m *Manager) SendToClient(roomID string, senderHost *ws.Conn, clientID string, msg protocol.Message) bool {
+	roomID = normalizeRoomID(roomID)
 	m.mu.RLock()
 	r, ok := m.onlineRooms[roomID]
-	if !ok {
+	if !ok || r.HostConn != senderHost {
 		m.mu.RUnlock()
 		return false
 	}
@@ -331,6 +373,7 @@ func (m *Manager) SendToClient(roomID, clientID string, msg protocol.Message) bo
 
 // IssueUploadToken creates a one-time upload token bound to a pending host registration.
 func (m *Manager) IssueUploadToken(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn, ttl time.Duration) string {
+	roomID = normalizeRoomID(roomID)
 	token := randomHex(24)
 	now := time.Now()
 
@@ -368,11 +411,16 @@ func (m *Manager) ConsumeUploadToken(token string) (*PendingUpload, error) {
 	if time.Now().After(p.ExpiresAt) {
 		return nil, ErrInvalidUploadToken
 	}
+	if curClaim, claimed := m.claimedHosts[p.RoomID]; !claimed || curClaim != p.HostConn {
+		return nil, ErrInvalidUploadToken
+	}
 	return p, nil
 }
 
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
 	return hex.EncodeToString(b)
 }
