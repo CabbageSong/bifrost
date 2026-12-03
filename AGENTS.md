@@ -20,8 +20,11 @@
 * `internal/bundle`：前端目录打包为确定性 Zip、SHA-256 计算、Zip 炸弹与 Zip Slip 路径穿越防护、基于 SHA-256 的内容寻址缓存（CAS）。
 * `internal/protocol`：Server/Host/Client 信令与注册 JSON 消息体定义。
 * `internal/room`：`room_id ↔ host_id` 绑定查询与在线房间会话管理。
+* `internal/rpc`：DataChannel `rpc` 控制信道 ≤16KB 二进制分片重组器、请求-响应多路复用、服务端推送与 Host 鉴权中间件。
+* `internal/p2p`：Host 侧纯 STUN WebRTC `PeerConnection` 生命周期管理、Trickle ICE 协调与 `bufferedAmount` 背压发送器。
 * `internal/server`：HTTP 路由（子域名解析、静态托管、SPA 回退、Host 上传）与信令转发处理器。
-* `internal/ws`：轻量 RFC 6455 WebSocket 实现（阶段一保持零外部依赖）。
+* `internal/ws`：轻量 RFC 6455 WebSocket 实现（服务端与客户端，零外部依赖）。
+* `sdk/`：浏览器端零依赖原生 ES Module 基础库（`p2p-sdk.js`）及其自动化测试。
 * `docs/`：权威设计与阶段文档，任何协议或架构变更必须同步更新对应文档。
 
 ## 3. 编码与测试规范

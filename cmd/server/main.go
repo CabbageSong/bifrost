@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/p2p"
 	"github.com/p2p-web/p2p-web/internal/protocol"
 	"github.com/p2p-web/p2p-web/internal/room"
 	"github.com/p2p-web/p2p-web/internal/server"
@@ -45,6 +46,9 @@ func main() {
 	for _, raw := range strings.Split(*stunList, ",") {
 		u := strings.TrimSpace(raw)
 		if u != "" {
+			if err := p2p.ValidateICEURL(u); err != nil {
+				logger.Fatalf("invalid -stun URL %q: %v", u, err)
+			}
 			iceServers = append(iceServers, protocol.ICEServer{URLs: []string{u}})
 		}
 	}

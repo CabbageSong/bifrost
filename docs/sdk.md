@@ -94,6 +94,14 @@ Offset  Size    Field           Description
 16      N       Payload         实际载荷数据（N <= 16368 字节）
 ```
 
+重组完成后，各控制帧类型的逻辑载荷格式约定如下：
+* `REQ` (`0x01`, `IS_BINARY=0`)：UTF-8 JSON `{"method": "<method_name>", "params": <object>}`。
+* `RESP` (`0x02`)：当 `IS_BINARY=0` 时为业务结果对象的 UTF-8 JSON；当 `IS_BINARY=1` 时为原始二进制字节（SDK 侧解析为 `Uint8Array`）。
+* `ERR` (`0x04`, `IS_BINARY=0`)：UTF-8 JSON `{"code": "<ERROR_CODE>", "message": "<human_readable_reason>"}`（SDK 侧还原为 `P2PError`）。
+* `PUSH` (`0x03`, `RequestID=0`, `IS_BINARY=0`)：UTF-8 JSON `{"event": "<event_name>", "data": <any>}`。
+* `PING` / `PONG` (`0x05` / `0x06`)：原样回显可选探测载荷。
+* 安全限制：双端重组器默认限制单条逻辑控制消息最大长度 `TotalLength <= 4 MiB`，单连接并发未完成分片重组上限 `32`。
+
 ### 2.2 流式信道（Label: `stream:<stream_id>`）
 
 先通过 `rpc` 通道协商流元数据（获取 `stream_id`、`filename`、`size`、`mime`），随后在独立 DataChannel 上传输原始流帧：

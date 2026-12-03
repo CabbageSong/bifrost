@@ -19,7 +19,9 @@ import (
 
 	"github.com/p2p-web/p2p-web/internal/auth"
 	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/p2p"
 	"github.com/p2p-web/p2p-web/internal/protocol"
+	"github.com/p2p-web/p2p-web/internal/rpc"
 	"github.com/p2p-web/p2p-web/internal/server"
 	"github.com/p2p-web/p2p-web/internal/ws"
 )
@@ -72,6 +74,7 @@ type hostLoopConfig struct {
 	httpBase       string
 	zipBytes       []byte
 	bundleSHA      string
+	p2pMgr         *p2p.Manager
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 	readTimeout    time.Duration
@@ -84,9 +87,17 @@ func runHost(args []string) {
 	keyPath := fs.String("key", "./host.key", "path to P-256 private key PEM")
 	serverURL := fs.String("server", "http://127.0.0.1:8080", "base URL of signaling server (http:// or https://)")
 	webDir := fs.String("web-dir", "./examples/hello-web", "directory containing static frontend files (must include index.html)")
+	stunList := fs.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs (TURN is forbidden)")
+	authUser := fs.String("user", "admin", "username for auth.login when -password is set")
+	authPass := fs.String("password", "", "optional password enabling Host-side RPC authentication middleware")
 	_ = fs.Parse(args)
 
 	logger := log.New(os.Stdout, "[host] ", log.LstdFlags)
+
+	iceServers, err := p2p.ParseSTUNServers(strings.Split(*stunList, ","))
+	if err != nil {
+		logger.Fatalf("invalid -stun configuration: %v", err)
+	}
 
 	privKey, err := auth.LoadPrivateKeyPEM(*keyPath)
 	if err != nil {
@@ -105,6 +116,17 @@ func runHost(args []string) {
 		logger.Fatalf("invalid server URL %q: %v", *serverURL, err)
 	}
 
+	router := buildHostRPCRouter(hostID, *authUser, *authPass)
+	p2pMgr, err := p2p.NewManager(p2p.Config{
+		ICEServers: iceServers,
+		Router:     router,
+		Logger:     logger,
+	})
+	if err != nil {
+		logger.Fatalf("init WebRTC manager failed: %v", err)
+	}
+	defer p2pMgr.CloseAll()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -115,6 +137,7 @@ func runHost(args []string) {
 		httpBase:       httpBase,
 		zipBytes:       zipBytes,
 		bundleSHA:      bundleSHA,
+		p2pMgr:         p2pMgr,
 		initialBackoff: time.Second,
 		maxBackoff:     30 * time.Second,
 		logger:         logger,
@@ -122,6 +145,50 @@ func runHost(args []string) {
 	if err != nil {
 		logger.Fatalf("%v", err)
 	}
+}
+
+func buildHostRPCRouter(hostID, username, password string) *rpc.Router {
+	router := rpc.NewRouter()
+
+	if password != "" {
+		authMw := rpc.NewTokenAuthenticator(12*time.Hour, "auth.login", "sys.ping")
+		router.Use(authMw.Middleware())
+		router.Handle("auth.login", func(_ context.Context, sess *rpc.Session, req *rpc.Request) (rpc.Response, error) {
+			var p struct {
+				User string `json:"user"`
+				Pass string `json:"pass"`
+			}
+			if err := req.DecodeParams(&p); err != nil {
+				return rpc.Response{}, err
+			}
+			if !rpc.ConstantTimeEqual(p.User, username) || !rpc.ConstantTimeEqual(p.Pass, password) {
+				return rpc.Response{}, rpc.NewError(rpc.ErrCodeUnauthorized, "invalid username or password")
+			}
+			token := authMw.IssueToken(sess, p.User)
+			return rpc.JSONResponse(map[string]string{
+				"token": token,
+				"user":  p.User,
+			}), nil
+		})
+	}
+
+	router.Handle("sys.ping", func(_ context.Context, sess *rpc.Session, _ *rpc.Request) (rpc.Response, error) {
+		return rpc.JSONResponse(map[string]any{
+			"pong":      true,
+			"host_id":   hostID,
+			"peer_id":   sess.PeerID(),
+			"server_ts": time.Now().UnixMilli(),
+		}), nil
+	})
+
+	router.Handle("host.info", func(_ context.Context, sess *rpc.Session, _ *rpc.Request) (rpc.Response, error) {
+		return rpc.JSONResponse(map[string]any{
+			"host_id": hostID,
+			"user":    sess.Subject(),
+		}), nil
+	})
+
+	return router
 }
 
 var errPermanentServerError = errors.New("permanent server error")
@@ -181,6 +248,16 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 	defer conn.Close()
 	conn.SetReadTimeout(cfg.readTimeout)
 
+	if cfg.p2pMgr != nil {
+		cfg.p2pMgr.SetSignalSender(func(out protocol.Message) error {
+			return conn.WriteJSON(out)
+		})
+		defer func() {
+			cfg.p2pMgr.SetSignalSender(nil)
+			cfg.p2pMgr.CleanupHalfOpenPeers()
+		}()
+	}
+
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -232,9 +309,24 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 				cfg.onRegistered(msg.RoomID)
 			}
 
-		case protocol.TypeOffer, protocol.TypeICECandidate, protocol.TypeClientDisconnected:
-			// Phase 2 will attach WebRTC PeerConnection handling here.
-			cfg.logger.Printf("received signaling event type=%s client_id=%s", msg.Type, msg.ClientID)
+		case protocol.TypeOffer:
+			if cfg.p2pMgr != nil {
+				if err := cfg.p2pMgr.HandleOffer(msg.ClientID, msg.SDP); err != nil {
+					cfg.logger.Printf("handle offer from %s failed: %v", msg.ClientID, err)
+				}
+			}
+
+		case protocol.TypeICECandidate:
+			if cfg.p2pMgr != nil {
+				if err := cfg.p2pMgr.HandleICECandidate(msg.ClientID, msg.Candidate); err != nil {
+					cfg.logger.Printf("handle ice_candidate from %s failed: %v", msg.ClientID, err)
+				}
+			}
+
+		case protocol.TypeClientDisconnected:
+			if cfg.p2pMgr != nil {
+				cfg.p2pMgr.HandleClientSignalDisconnected(msg.ClientID)
+			}
 
 		case protocol.TypeError:
 			if msg.Code == protocol.ErrCodeHostNotBound {
