@@ -31,10 +31,14 @@
     });
 
     pingBtn.onclick = async () => {
-      const t0 = performance.now();
-      const res = await client.rpc('sys.ping', {});
-      const rtt = (performance.now() - t0).toFixed(2);
-      outputEl.textContent = JSON.stringify({ ...res, rtt_ms: Number(rtt) }, null, 2);
+      try {
+        const t0 = performance.now();
+        const res = await client.rpc('sys.ping', {});
+        const rtt = (performance.now() - t0).toFixed(2);
+        outputEl.textContent = JSON.stringify({ ...res, rtt_ms: Number(rtt) }, null, 2);
+      } catch (err) {
+        outputEl.textContent = `RPC 错误 [${err.code || 'ERROR'}]: ${err.message}`;
+      }
     };
 
     try {

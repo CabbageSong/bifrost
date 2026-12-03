@@ -7,11 +7,15 @@ import (
 )
 
 const (
-	LowWaterMark  uint64 = 64 * 1024  // 64 KiB
-	HighWaterMark uint64 = 256 * 1024 // 256 KiB
+	MaxDataChannelFrameBytes = 16 * 1024 // 16384 bytes strict per-frame ceiling
+	LowWaterMark      uint64 = 64 * 1024  // 64 KiB
+	HighWaterMark     uint64 = 256 * 1024 // 256 KiB
 )
 
-var ErrDataChannelClosed = errors.New("datachannel closed")
+var (
+	ErrDataChannelClosed = errors.New("datachannel closed")
+	ErrFrameTooLarge     = errors.New("datachannel frame exceeds 16 KiB limit")
+)
 
 // DataChannelLike abstracts a WebRTC DataChannel for backpressure-controlled sending and unit testing.
 type DataChannelLike interface {
@@ -74,6 +78,10 @@ func (w *BackpressureWriter) NotifyClosed() {
 // Send writes a single frame (<= 16 KiB) to the DataChannel and pauses if bufferedAmount >= highWater
 // until bufferedAmount drops to or below lowWater (or ctx/channel closes).
 func (w *BackpressureWriter) Send(ctx context.Context, frame []byte) error {
+	if len(frame) > MaxDataChannelFrameBytes {
+		return ErrFrameTooLarge
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

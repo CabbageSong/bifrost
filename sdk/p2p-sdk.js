@@ -10,6 +10,7 @@ export const HIGH_WATER_MARK = 256 * 1024; // 256 KiB
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_MAX_IN_FLIGHT = 32;
+export const DEFAULT_REASSEMBLY_TTL_MS = 30 * 1000; // 30s idle fragment timeout
 
 export const FrameType = Object.freeze({
   REQ: 0x01,
@@ -41,6 +42,22 @@ function isValidFrameType(t) {
   return t >= FrameType.REQ && t <= FrameType.PONG;
 }
 
+export function toUint8Array(input) {
+  if (input == null) {
+    return new Uint8Array(0);
+  }
+  if (input instanceof Uint8Array) {
+    return input;
+  }
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new P2PError('ERR_INVALID_ARGUMENT', 'Expected Uint8Array, ArrayBuffer, or ArrayBufferView');
+}
+
 export function splitFrames(frameType, isBinary, requestId, payloadBytes, maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES) {
   if (!isValidFrameType(frameType)) {
     throw new P2PError('ERR_INVALID_FRAME', `Unknown frame type: 0x${frameType.toString(16)}`);
@@ -48,7 +65,7 @@ export function splitFrames(frameType, isBinary, requestId, payloadBytes, maxMes
   if (frameType === FrameType.PUSH && requestId !== 0) {
     throw new P2PError('ERR_INVALID_FRAME', 'PUSH frame must use RequestID 0');
   }
-  const bytes = payloadBytes instanceof Uint8Array ? payloadBytes : new Uint8Array(payloadBytes || 0);
+  const bytes = toUint8Array(payloadBytes);
   const total = bytes.byteLength;
   if (total > maxMessageBytes) {
     throw new P2PError('ERR_MESSAGE_TOO_LARGE', `Payload length ${total} exceeds max ${maxMessageBytes}`);
@@ -91,16 +108,15 @@ export function splitFrames(frameType, isBinary, requestId, payloadBytes, maxMes
 }
 
 export function parseFrame(rawInput) {
-  const raw = rawInput instanceof Uint8Array
-    ? rawInput
-    : rawInput instanceof ArrayBuffer
-      ? new Uint8Array(rawInput)
-      : ArrayBuffer.isView(rawInput)
-        ? new Uint8Array(rawInput.buffer, rawInput.byteOffset, rawInput.byteLength)
-        : null;
+  let raw;
+  try {
+    raw = toUint8Array(rawInput);
+  } catch {
+    throw new P2PError('ERR_INVALID_FRAME', 'Frame must be binary buffer');
+  }
 
-  if (!raw || raw.byteLength < HEADER_SIZE || raw.byteLength > MAX_FRAME_SIZE) {
-    throw new P2PError('ERR_INVALID_FRAME', `Frame size out of bounds [16, 16384]`);
+  if (raw.byteLength < HEADER_SIZE || raw.byteLength > MAX_FRAME_SIZE) {
+    throw new P2PError('ERR_INVALID_FRAME', 'Frame size out of bounds [16, 16384]');
   }
 
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -140,13 +156,26 @@ export function parseFrame(rawInput) {
 }
 
 export class FrameReassembler {
-  constructor(maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES, maxInFlight = DEFAULT_MAX_IN_FLIGHT) {
+  constructor(
+    maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
+    maxInFlight = DEFAULT_MAX_IN_FLIGHT,
+    ttlMs = DEFAULT_REASSEMBLY_TTL_MS
+  ) {
     this.maxMessageBytes = maxMessageBytes;
     this.maxInFlight = maxInFlight;
+    this.ttlMs = ttlMs;
     this.inflight = new Map();
   }
 
-  push(rawInput) {
+  _pruneExpired(now) {
+    for (const [k, v] of this.inflight) {
+      if (now > v.expiresAt) {
+        this.inflight.delete(k);
+      }
+    }
+  }
+
+  push(rawInput, now = Date.now()) {
     const f = parseFrame(rawInput);
     if (f.totalLength > this.maxMessageBytes) {
       throw new P2PError('ERR_MESSAGE_TOO_LARGE', `Declared totalLength ${f.totalLength} exceeds cap`);
@@ -158,7 +187,11 @@ export class FrameReassembler {
     }
 
     const key = `${f.type}:${f.requestId}`;
-    const existing = this.inflight.get(key);
+    let existing = this.inflight.get(key);
+    if (existing && now > existing.expiresAt) {
+      this.inflight.delete(key);
+      existing = undefined;
+    }
 
     if (!existing && !f.moreFragments) {
       if (f.chunkOffset !== 0 || chunkLen !== f.totalLength) {
@@ -178,6 +211,7 @@ export class FrameReassembler {
       if (f.chunkOffset !== 0 || chunkLen === 0 || chunkLen >= f.totalLength) {
         throw new P2PError('ERR_FRAGMENT_MISMATCH', 'Invalid initial fragment');
       }
+      this._pruneExpired(now);
       if (this.inflight.size >= this.maxInFlight) {
         throw new P2PError('ERR_TOO_MANY_IN_FLIGHT', 'Too many concurrent fragmented messages');
       }
@@ -188,6 +222,7 @@ export class FrameReassembler {
         isBinary: f.isBinary,
         receivedLength: chunkLen,
         chunks: [copy],
+        expiresAt: now + this.ttlMs,
       });
       return null;
     }
@@ -209,6 +244,7 @@ export class FrameReassembler {
     copy.set(f.chunk);
     existing.chunks.push(copy);
     existing.receivedLength += chunkLen;
+    existing.expiresAt = now + this.ttlMs;
 
     if (f.moreFragments) {
       if (existing.receivedLength >= existing.totalLength) {
@@ -238,45 +274,64 @@ export class FrameReassembler {
   }
 }
 
-export async function sendFrameWithBackpressure(dc, frame, highWater = HIGH_WATER_MARK) {
-  if (!dc || dc.readyState !== 'open') {
+export async function sendFrameWithBackpressure(dc, frame, highWater = HIGH_WATER_MARK, signal = null) {
+  const bytes = toUint8Array(frame);
+  if (bytes.byteLength > MAX_FRAME_SIZE) {
+    throw new P2PError('ERR_FRAME_TOO_LARGE', `Frame size ${bytes.byteLength} exceeds 16 KiB limit`);
+  }
+  if (signal?.aborted || !dc || dc.readyState !== 'open') {
     throw new P2PError('ERR_CHANNEL_CLOSED', 'DataChannel is not open');
   }
-  dc.send(frame);
+
+  dc.send(bytes);
 
   while (dc.bufferedAmount >= highWater) {
-    if (dc.readyState !== 'open') {
+    if (signal?.aborted || dc.readyState !== 'open') {
       throw new P2PError('ERR_CHANNEL_CLOSED', 'DataChannel closed while waiting for backpressure');
     }
     await new Promise((resolve, reject) => {
+      let prevLow = null;
+      const useDOMEvents = typeof dc.addEventListener === 'function';
+
       const cleanup = () => {
-        dc.removeEventListener?.('bufferedamountlow', onLow);
-        dc.removeEventListener?.('close', onClose);
-        dc.removeEventListener?.('error', onClose);
+        if (useDOMEvents) {
+          dc.removeEventListener('bufferedamountlow', onLow);
+          dc.removeEventListener('close', onClose);
+          dc.removeEventListener('error', onClose);
+        } else if (dc.onbufferedamountlow === onLowFallback) {
+          dc.onbufferedamountlow = prevLow;
+        }
+        signal?.removeEventListener('abort', onClose);
       };
+
       const onLow = () => {
         cleanup();
+        resolve();
+      };
+      const onLowFallback = (ev) => {
+        cleanup();
+        prevLow?.(ev);
         resolve();
       };
       const onClose = () => {
         cleanup();
         reject(new P2PError('ERR_CHANNEL_CLOSED', 'DataChannel closed during backpressure wait'));
       };
-      if (typeof dc.addEventListener === 'function') {
+
+      if (useDOMEvents) {
         dc.addEventListener('bufferedamountlow', onLow);
         dc.addEventListener('close', onClose);
         dc.addEventListener('error', onClose);
       } else {
-        const prevLow = dc.onbufferedamountlow;
-        dc.onbufferedamountlow = (ev) => {
-          dc.onbufferedamountlow = prevLow;
-          prevLow?.(ev);
-          resolve();
-        };
+        prevLow = dc.onbufferedamountlow;
+        dc.onbufferedamountlow = onLowFallback;
       }
-      if (dc.bufferedAmount < highWater) {
-        cleanup();
-        resolve();
+      signal?.addEventListener('abort', onClose, { once: true });
+
+      if (signal?.aborted || dc.readyState !== 'open') {
+        onClose();
+      } else if (dc.bufferedAmount < highWater) {
+        onLow();
       }
     });
   }
@@ -288,11 +343,15 @@ function sanitizeSTUNServers(iceServers) {
   for (const entry of iceServers) {
     if (!entry || !entry.urls) continue;
     const rawList = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
-    const stunOnly = rawList.filter((u) => {
-      if (typeof u !== 'string') return false;
-      const lower = u.trim().toLowerCase();
-      return lower.startsWith('stun:') || lower.startsWith('stuns:');
-    });
+    const stunOnly = [];
+    for (const u of rawList) {
+      if (typeof u !== 'string') continue;
+      const trimmed = u.trim();
+      const lower = trimmed.toLowerCase();
+      if (lower.startsWith('stun:') || lower.startsWith('stuns:')) {
+        stunOnly.push(trimmed);
+      }
+    }
     if (stunOnly.length > 0) {
       out.push({ urls: stunOnly });
     }
@@ -319,13 +378,19 @@ export class P2PClient {
     this._pendingCalls = new Map();
     this._pendingPings = new Map();
     this._nextRequestId = 1;
-    this._sendChain = Promise.resolve();
+
+    this._frameWriteChain = Promise.resolve();
+    this._pushChain = Promise.resolve();
+
+    this._connSeq = 0;
+    this._cancelPendingConnect = null;
+    this._connectPromise = null;
+    this._transportAbort = null;
 
     this._ws = null;
     this._pc = null;
     this._rpcDC = null;
     this._reassembler = new FrameReassembler(this.maxMessageBytes);
-    this._connectPromise = null;
   }
 
   on(event, handler) {
@@ -376,13 +441,17 @@ export class P2PClient {
     if (this.state === 'connected') return;
     if (this._connectPromise) return this._connectPromise;
 
-    this._connectPromise = this._doConnect().finally(() => {
-      this._connectPromise = null;
+    const seq = ++this._connSeq;
+    const p = this._doConnect(seq).finally(() => {
+      if (this._connectPromise === p) {
+        this._connectPromise = null;
+      }
     });
-    return this._connectPromise;
+    this._connectPromise = p;
+    return p;
   }
 
-  async _doConnect() {
+  async _doConnect(seq) {
     if (typeof this.WebSocketImpl !== 'function') {
       throw new P2PError('ERR_UNSUPPORTED_ENV', 'WebSocket is not available');
     }
@@ -391,22 +460,28 @@ export class P2PClient {
     }
 
     this._reassembler = new FrameReassembler(this.maxMessageBytes);
+    this._frameWriteChain = Promise.resolve();
+    this._pushChain = Promise.resolve();
+    this._transportAbort = new AbortController();
     this._setState('connecting');
 
     const wsUrl = this._resolveSignalUrl();
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let aborted = false;
       let remoteDescSet = false;
       const pendingCandidates = [];
+      let signalQueue = Promise.resolve();
 
       const timer = setTimeout(() => {
         fail(new P2PError('ERR_CONNECT_TIMEOUT', `P2P connection timed out after ${this.connectTimeoutMs}ms`), 'failed');
       }, this.connectTimeoutMs);
 
       const succeed = () => {
-        if (settled) return;
+        if (settled || seq !== this._connSeq) return;
         settled = true;
+        this._cancelPendingConnect = null;
         clearTimeout(timer);
         this._setState('connected');
         // Once P2P "rpc" channel is open, close the signaling WebSocket cleanly.
@@ -417,10 +492,15 @@ export class P2PClient {
       const fail = (err, targetState = 'failed') => {
         if (settled) return;
         settled = true;
+        aborted = true;
+        this._cancelPendingConnect = null;
+        this._connectPromise = null;
         clearTimeout(timer);
         this._cleanupTransport(targetState, err);
         reject(err);
       };
+
+      this._cancelPendingConnect = fail;
 
       const ws = new this.WebSocketImpl(wsUrl);
       this._ws = ws;
@@ -437,7 +517,9 @@ export class P2PClient {
         }
       };
 
-      ws.onmessage = async (ev) => {
+      const processSignalMessage = async (ev) => {
+        if (aborted || seq !== this._connSeq) return;
+
         let msg;
         try {
           msg = JSON.parse(typeof ev.data === 'string' ? ev.data : textDecoder.decode(ev.data));
@@ -452,6 +534,7 @@ export class P2PClient {
           }
 
           if (msg.type === 'ready') {
+            if (this._pc) return;
             this.clientId = msg.client_id;
             this.roomId = msg.room_id;
 
@@ -460,6 +543,7 @@ export class P2PClient {
             this._pc = pc;
 
             pc.onicecandidate = (iceEv) => {
+              if (seq !== this._connSeq) return;
               if (iceEv.candidate && this._ws && this._ws.readyState === 1) {
                 const candInit = typeof iceEv.candidate.toJSON === 'function'
                   ? iceEv.candidate.toJSON()
@@ -472,6 +556,7 @@ export class P2PClient {
             };
 
             const onStateCheck = () => {
+              if (seq !== this._connSeq) return;
               const iceState = pc.iceConnectionState;
               const connState = pc.connectionState;
               if (iceState === 'failed' || connState === 'failed') {
@@ -485,8 +570,11 @@ export class P2PClient {
                   this._cleanupTransport('failed', err);
                 }
               } else if (connState === 'closed' || iceState === 'closed') {
-                if (settled && this.state === 'connected') {
-                  this._cleanupTransport('disconnected', new P2PError('ERR_DISCONNECTED', 'PeerConnection closed'));
+                const closeErr = new P2PError('ERR_DISCONNECTED', 'PeerConnection closed');
+                if (!settled) {
+                  fail(closeErr, 'failed');
+                } else if (this.state === 'connected') {
+                  this._cleanupTransport('disconnected', closeErr);
                 }
               }
             };
@@ -499,15 +587,18 @@ export class P2PClient {
             this._rpcDC = dc;
 
             dc.onopen = () => {
+              if (seq !== this._connSeq) return;
               dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
               succeed();
             };
 
             dc.onmessage = (dcEv) => {
+              if (seq !== this._connSeq) return;
               this._handleRPCFrame(dcEv.data);
             };
 
             dc.onclose = () => {
+              if (seq !== this._connSeq) return;
               const closeErr = new P2PError('ERR_DISCONNECTED', 'P2P rpc DataChannel closed');
               if (!settled) {
                 fail(closeErr, 'failed');
@@ -517,7 +608,10 @@ export class P2PClient {
             };
 
             const offer = await pc.createOffer();
+            if (aborted || seq !== this._connSeq) return;
             await pc.setLocalDescription(offer);
+            if (aborted || seq !== this._connSeq) return;
+
             if (this._ws && this._ws.readyState === 1) {
               this._ws.send(JSON.stringify({
                 type: 'offer',
@@ -529,26 +623,44 @@ export class P2PClient {
 
           if (msg.type === 'answer' && this._pc) {
             await this._pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+            if (aborted || seq !== this._connSeq || !this._pc) return;
             remoteDescSet = true;
             while (pendingCandidates.length > 0) {
               const c = pendingCandidates.shift();
-              await this._pc.addIceCandidate(c);
+              try {
+                await this._pc.addIceCandidate(c);
+              } catch {
+                // Ignore unsupported individual candidate; ICE state machine decides connectivity.
+              }
+              if (aborted || seq !== this._connSeq || !this._pc) return;
             }
             return;
           }
 
-          if (msg.type === 'ice_candidate' && msg.candidate && this._pc) {
+          if (msg.type === 'ice_candidate' && this._pc) {
+            const cand = msg.candidate;
+            if (!cand || typeof cand.candidate !== 'string' || !cand.candidate.trim()) {
+              return;
+            }
             if (!remoteDescSet) {
               if (pendingCandidates.length < 64) {
-                pendingCandidates.push(msg.candidate);
+                pendingCandidates.push(cand);
               }
             } else {
-              await this._pc.addIceCandidate(msg.candidate);
+              try {
+                await this._pc.addIceCandidate(cand);
+              } catch {
+                // Ignore unsupported individual candidate.
+              }
             }
           }
         } catch (err) {
           fail(err instanceof P2PError ? err : new P2PError('ERR_WEBRTC_NEGOTIATION', err.message), 'failed');
         }
+      };
+
+      ws.onmessage = (ev) => {
+        signalQueue = signalQueue.then(() => processSignalMessage(ev), () => processSignalMessage(ev));
       };
     });
   }
@@ -562,16 +674,40 @@ export class P2PClient {
     return id === 0 ? this._allocRequestId() : id;
   }
 
-  _sendLogical(frameType, isBinary, requestId, payloadBytes) {
+  _enqueueSingleFrame(dc, frame, signal) {
+    const step = () => {
+      if (signal?.aborted || dc !== this._rpcDC) {
+        throw new P2PError('ERR_CHANNEL_CLOSED', 'DataChannel session closed');
+      }
+      return sendFrameWithBackpressure(dc, frame, HIGH_WATER_MARK, signal);
+    };
+    const next = this._frameWriteChain.then(step, step);
+    this._frameWriteChain = next.catch(() => {});
+    return next;
+  }
+
+  async _sendLogical(frameType, isBinary, requestId, payloadBytes) {
+    const dc = this._rpcDC;
+    const signal = this._transportAbort?.signal;
+    if (!dc || dc.readyState !== 'open' || signal?.aborted) {
+      throw new P2PError('ERR_CHANNEL_CLOSED', 'DataChannel is not open');
+    }
+
     const frames = splitFrames(frameType, isBinary, requestId, payloadBytes, this.maxMessageBytes);
-    const run = async () => {
+
+    const writeAllFrames = async () => {
       for (const frame of frames) {
-        await sendFrameWithBackpressure(this._rpcDC, frame);
+        await this._enqueueSingleFrame(dc, frame, signal);
       }
     };
-    const next = this._sendChain.then(run, run);
-    this._sendChain = next.catch(() => {});
-    return next;
+
+    if (frameType === FrameType.PUSH) {
+      const next = this._pushChain.then(writeAllFrames, writeAllFrames);
+      this._pushChain = next.catch(() => {});
+      return next;
+    }
+
+    return writeAllFrames();
   }
 
   _handleRPCFrame(rawData) {
@@ -640,11 +776,13 @@ export class P2PClient {
         const handlers = this._pushHandlers.get(env.event);
         if (handlers) {
           for (const fn of handlers) {
-            try {
-              fn(env.data);
-            } catch {
-              // Ignore user push listener exceptions.
-            }
+            queueMicrotask(() => {
+              try {
+                fn(env.data);
+              } catch {
+                // Ignore user push listener exceptions.
+              }
+            });
           }
         }
         break;
@@ -688,7 +826,7 @@ export class P2PClient {
       throw new P2PError('ERR_NOT_CONNECTED', 'P2P client is not connected');
     }
     const requestId = this._allocRequestId();
-    const bytes = typeof payload === 'string' ? textEncoder.encode(payload) : payload;
+    const bytes = typeof payload === 'string' ? textEncoder.encode(payload) : toUint8Array(payload);
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -707,7 +845,13 @@ export class P2PClient {
   }
 
   close() {
-    this._cleanupTransport('disconnected', new P2PError('ERR_CLIENT_CLOSED', 'Client closed'));
+    this._connSeq++;
+    const closeErr = new P2PError('ERR_CLIENT_CLOSED', 'Client closed');
+    if (this._cancelPendingConnect) {
+      this._cancelPendingConnect(closeErr, 'disconnected');
+      return;
+    }
+    this._cleanupTransport('disconnected', closeErr);
   }
 
   _closeSignalingWS() {
@@ -726,6 +870,13 @@ export class P2PClient {
   }
 
   _cleanupTransport(targetState, reasonErr) {
+    if (this._transportAbort) {
+      this._transportAbort.abort();
+      this._transportAbort = null;
+    }
+    this._frameWriteChain = Promise.resolve();
+    this._pushChain = Promise.resolve();
+
     this._closeSignalingWS();
 
     if (this._rpcDC) {

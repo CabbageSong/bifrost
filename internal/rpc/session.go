@@ -11,6 +11,8 @@ import (
 
 const (
 	DefaultMaxConcurrentRequests = 64
+	maxConcurrentMultiFrameSends = 16
+	asyncQueueSize               = 64
 	ErrCodeTooManyRequests       = "TOO_MANY_REQUESTS"
 )
 
@@ -31,6 +33,13 @@ type pendingCall struct {
 	err error
 }
 
+type controlReply struct {
+	frameType byte
+	isBinary  bool
+	requestID uint32
+	payload   []byte
+}
+
 // SessionConfig configures a bidirectional RPC control-channel Session.
 type SessionConfig struct {
 	PeerID                string
@@ -49,12 +58,15 @@ type Session struct {
 	maxMsgBytes int
 	reassembler *Reassembler
 	reqSem      chan struct{}
+	fragSendSem chan struct{}
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 
-	sendMu sync.Mutex
+	pushSendMu sync.Mutex
+	ctrlOutCh  chan controlReply
+	pushInCh   chan *Message
 
 	nextReqID atomic.Uint32
 	callsMu   sync.Mutex
@@ -79,20 +91,71 @@ func NewSession(cfg SessionConfig, sendFrame func([]byte) error) *Session {
 		cfg.MaxConcurrentRequests = DefaultMaxConcurrentRequests
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{
+	s := &Session{
 		peerID:       cfg.PeerID,
 		router:       cfg.Router,
 		sendFrame:    sendFrame,
 		maxMsgBytes:  cfg.MaxMessageBytes,
 		reassembler:  NewReassembler(cfg.MaxMessageBytes, cfg.MaxInFlightFragments),
 		reqSem:       make(chan struct{}, cfg.MaxConcurrentRequests),
+		fragSendSem:  make(chan struct{}, maxConcurrentMultiFrameSends),
 		ctx:          ctx,
 		cancel:       cancel,
+		ctrlOutCh:    make(chan controlReply, asyncQueueSize),
+		pushInCh:     make(chan *Message, asyncQueueSize),
 		calls:        make(map[uint32]chan pendingCall),
 		pings:        make(map[uint32]chan []byte),
 		pushHandlers: make(map[string][]func(json.RawMessage)),
 		meta:         make(map[string]any),
 	}
+	go s.controlWriteWorker()
+	go s.pushDispatchWorker()
+	return s
+}
+
+func (s *Session) controlWriteWorker() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case item := <-s.ctrlOutCh:
+			_ = s.sendLogical(item.frameType, item.isBinary, item.requestID, item.payload)
+		}
+	}
+}
+
+func (s *Session) pushDispatchWorker() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case msg := <-s.pushInCh:
+			s.dispatchPushSync(msg)
+		}
+	}
+}
+
+func (s *Session) enqueueControlReply(frameType byte, isBinary bool, requestID uint32, payload []byte) {
+	select {
+	case <-s.ctx.Done():
+	case s.ctrlOutCh <- controlReply{
+		frameType: frameType,
+		isBinary:  isBinary,
+		requestID: requestID,
+		payload:   payload,
+	}:
+	default:
+		// Control outbound queue saturated; drop non-critical reply rather than deadlocking readLoop.
+	}
+}
+
+func (s *Session) enqueueErrorReply(requestID uint32, err error) {
+	wireErr := toWireError(err)
+	raw, marshalErr := json.Marshal(wireErr)
+	if marshalErr != nil {
+		raw = []byte(`{"code":"INTERNAL_ERROR","message":"internal server error"}`)
+	}
+	s.enqueueControlReply(FrameErr, false, requestID, raw)
 }
 
 // PeerID returns the peer identifier (e.g. signaling client_id) associated with this session.
@@ -161,6 +224,7 @@ func (s *Session) Close() error {
 }
 
 // HandleRawFrame feeds a single raw DataChannel binary frame into the session.
+// It never performs synchronous network writes or user callbacks on the caller's readLoop goroutine.
 func (s *Session) HandleRawFrame(raw []byte) error {
 	if s.ctx.Err() != nil {
 		return ErrSessionClosed
@@ -175,7 +239,7 @@ func (s *Session) HandleRawFrame(raw []byte) error {
 
 	switch msg.Type {
 	case FramePing:
-		_ = s.sendLogical(FramePong, msg.IsBinary, msg.RequestID, msg.Payload)
+		s.enqueueControlReply(FramePong, msg.IsBinary, msg.RequestID, msg.Payload)
 	case FramePong:
 		s.resolvePing(msg.RequestID, msg.Payload)
 	case FrameReq:
@@ -183,30 +247,39 @@ func (s *Session) HandleRawFrame(raw []byte) error {
 	case FrameResp, FrameErr:
 		s.resolveCall(msg)
 	case FramePush:
-		s.dispatchPush(msg)
+		select {
+		case <-s.ctx.Done():
+		case s.pushInCh <- msg:
+		default:
+		}
 	}
 	return nil
 }
 
 func (s *Session) handleIncomingRequest(msg *Message) {
 	if s.router == nil {
-		_ = s.sendError(msg.RequestID, NewError(ErrCodeMethodNotFound, "rpc router not configured"))
+		s.enqueueErrorReply(msg.RequestID, NewError(ErrCodeMethodNotFound, "rpc router not configured"))
 		return
 	}
 	if msg.IsBinary {
-		_ = s.sendError(msg.RequestID, NewError(ErrCodeBadRequest, "REQ frame must use JSON envelope"))
+		s.enqueueErrorReply(msg.RequestID, NewError(ErrCodeBadRequest, "REQ frame must use JSON envelope"))
 		return
 	}
 
 	select {
 	case s.reqSem <- struct{}{}:
 	default:
-		_ = s.sendError(msg.RequestID, NewError(ErrCodeTooManyRequests, "too many concurrent rpc requests"))
+		s.enqueueErrorReply(msg.RequestID, NewError(ErrCodeTooManyRequests, "too many concurrent rpc requests"))
 		return
 	}
 
 	go func() {
-		defer func() { <-s.reqSem }()
+		defer func() {
+			<-s.reqSem
+			if r := recover(); r != nil {
+				_ = s.sendError(msg.RequestID, NewError(ErrCodeInternal, "internal server error"))
+			}
+		}()
 
 		var wire requestWire
 		if err := json.Unmarshal(msg.Payload, &wire); err != nil || wire.Method == "" {
@@ -218,6 +291,7 @@ func (s *Session) handleIncomingRequest(msg *Message) {
 			RequestID: msg.RequestID,
 			Method:    wire.Method,
 			Params:    wire.Params,
+			Subject:   s.Subject(),
 		})
 		if s.ctx.Err() != nil {
 			return
@@ -244,7 +318,7 @@ func (s *Session) sendError(requestID uint32, err error) error {
 	wireErr := toWireError(err)
 	raw, marshalErr := json.Marshal(wireErr)
 	if marshalErr != nil {
-		raw = []byte(`{"code":"INTERNAL_ERROR","message":"failed to encode error"}`)
+		raw = []byte(`{"code":"INTERNAL_ERROR","message":"internal server error"}`)
 	}
 	return s.sendLogical(FrameErr, false, requestID, raw)
 }
@@ -275,7 +349,7 @@ func (s *Session) OnPush(event string, fn func(raw json.RawMessage)) {
 	s.pushMu.Unlock()
 }
 
-func (s *Session) dispatchPush(msg *Message) {
+func (s *Session) dispatchPushSync(msg *Message) {
 	if msg.IsBinary {
 		return
 	}
@@ -289,7 +363,10 @@ func (s *Session) dispatchPush(msg *Message) {
 	s.pushMu.RUnlock()
 
 	for _, fn := range handlers {
-		fn(env.Data)
+		func() {
+			defer func() { _ = recover() }()
+			fn(env.Data)
+		}()
 	}
 }
 
@@ -459,8 +536,20 @@ func (s *Session) sendLogical(frameType byte, isBinary bool, requestID uint32, p
 		return err
 	}
 
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
+	// PUSH frames share RequestID=0, so serialize multi-frame/concurrent pushes to prevent interleaving.
+	if frameType == FramePush {
+		s.pushSendMu.Lock()
+		defer s.pushSendMu.Unlock()
+	} else if len(frames) > 1 {
+		// Bound concurrent multi-frame streams below peer's DefaultMaxInFlightMessages (32)
+		// while allowing single-frame PING/PONG/ERR/small-RPC frames to interleave without head-of-line blocking.
+		select {
+		case <-s.ctx.Done():
+			return ErrSessionClosed
+		case s.fragSendSem <- struct{}{}:
+			defer func() { <-s.fragSendSem }()
+		}
+	}
 
 	for _, f := range frames {
 		if s.ctx.Err() != nil {

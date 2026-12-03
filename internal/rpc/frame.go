@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -114,6 +115,9 @@ func SplitFrames(frameType byte, isBinary bool, requestID uint32, payload []byte
 	if maxMsgBytes <= 0 {
 		maxMsgBytes = DefaultMaxMessageBytes
 	}
+	if uint64(maxMsgBytes) > math.MaxUint32 {
+		maxMsgBytes = math.MaxUint32
+	}
 	total := len(payload)
 	if total > maxMsgBytes {
 		return nil, ErrMessageTooLarge
@@ -190,6 +194,9 @@ func NewReassembler(maxMessageBytes int, maxInFlight int) *Reassembler {
 	if maxMessageBytes <= 0 {
 		maxMessageBytes = DefaultMaxMessageBytes
 	}
+	if uint64(maxMessageBytes) > math.MaxUint32 {
+		maxMessageBytes = math.MaxUint32
+	}
 	if maxInFlight <= 0 {
 		maxInFlight = DefaultMaxInFlightMessages
 	}
@@ -227,6 +234,11 @@ func (r *Reassembler) Push(raw []byte) (*Message, error) {
 	defer r.mu.Unlock()
 
 	existing, hasExisting := r.inflight[key]
+	if hasExisting && now.After(existing.expiresAt) {
+		delete(r.inflight, key)
+		existing = nil
+		hasExisting = false
+	}
 
 	// Fast path: unfragmented single-frame message.
 	if !hasExisting && !more {
@@ -270,10 +282,6 @@ func (r *Reassembler) Push(raw []byte) (*Message, error) {
 	}
 
 	// Subsequent fragment of an existing multi-frame message.
-	if now.After(existing.expiresAt) {
-		delete(r.inflight, key)
-		return nil, fmt.Errorf("%w: reassembly timed out", ErrFragmentMismatch)
-	}
 	if hdr.TotalLength != existing.totalLength || isBin != existing.isBinary {
 		delete(r.inflight, key)
 		return nil, fmt.Errorf("%w: inconsistent fragment metadata", ErrFragmentMismatch)
@@ -288,6 +296,7 @@ func (r *Reassembler) Push(raw []byte) (*Message, error) {
 	}
 
 	existing.buf = append(existing.buf, chunk...)
+	existing.expiresAt = now.Add(r.ttl)
 	if more {
 		if uint32(len(existing.buf)) >= existing.totalLength {
 			delete(r.inflight, key)

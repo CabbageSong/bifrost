@@ -23,23 +23,26 @@ p2p-web/
 ├── internal/
 │   ├── auth/            # P-256 密钥生成、公钥编码、防重放签名与验签
 │   ├── bundle/          # 静态前端 Zip 打包、SHA-256 校验、防路径穿越解压与 CAS 缓存
+│   ├── p2p/             # Host 侧纯 STUN WebRTC PeerConnection 管理与背压发送器
 │   ├── protocol/        # Host/Client 与 Server 之间的信令及注册协议定义
 │   ├── room/            # room_id <-> host_id 静态绑定表与在线房间状态管理
+│   ├── rpc/             # DataChannel rpc 控制信道 <=16KB 二进制分片重组器与鉴权中间件
 │   ├── server/          # HTTP 静态托管、SPA 回退、Host 上传接口与信令路由
 │   └── ws/              # 零外部依赖的 RFC 6455 WebSocket 实现（服务端 & 客户端）
+├── sdk/                 # 浏览器端零依赖 ES Module 基础库 (p2p-sdk.js) 与自动化测试
+├── examples/            # 示例静态前端页面
 ├── docs/                # 架构、SDK 与路线图文档
 ├── AGENTS.md
 └── go.mod
 ```
 
-## 快速开始（阶段一）
-
-> 阶段一零外部依赖，仅使用 Go 标准库（需 Go 1.22+）。
+## 快速开始
 
 ### 1. 运行测试
 
 ```bash
-go test -v ./...
+go test -race ./...
+node --test sdk/p2p-sdk.test.mjs
 ```
 
 ### 2. 生成 Host P-256 密钥并获取 `host_id`

@@ -138,6 +138,14 @@ func TestSessionMultiplexingAuthMiddlewareBinaryAndPush(t *testing.T) {
 		return BinaryResponse(buf), nil
 	})
 
+	router.Handle("who.am.i", func(_ context.Context, _ *Session, req *Request) (Response, error) {
+		return JSONResponse(map[string]string{"subject": req.Subject}), nil
+	})
+
+	router.Handle("boom.panic", func(_ context.Context, _ *Session, _ *Request) (Response, error) {
+		panic("unexpected handler crash")
+	})
+
 	// Wire two in-memory sessions directly across simulated ordered frame queues.
 	var hostSess, clientSess *Session
 	c2h := make(chan []byte, 256)
@@ -223,12 +231,19 @@ func TestSessionMultiplexingAuthMiddlewareBinaryAndPush(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 6. Server Push notification (>16KB) arrives intact on client.
+	// 6. Server Push notification (>16KB) arrives intact on client, AND calling RPC inside OnPush does not self-deadlock!
 	pushCh := make(chan string, 1)
 	clientSess.OnPush("sys.notice", func(raw json.RawMessage) {
+		var who struct {
+			Subject string `json:"subject"`
+		}
+		if callErr := clientSess.Call(ctx, "who.am.i", map[string]string{"token": loginRes.Token}, &who); callErr != nil {
+			t.Errorf("Call inside OnPush failed: %v", callErr)
+			return
+		}
 		var s string
 		_ = json.Unmarshal(raw, &s)
-		pushCh <- s
+		pushCh <- who.Subject + ":" + s
 	})
 	bigNotice := string(bytes.Repeat([]byte("P"), 35*1024))
 	if err := hostSess.Push("sys.notice", bigNotice); err != nil {
@@ -236,10 +251,16 @@ func TestSessionMultiplexingAuthMiddlewareBinaryAndPush(t *testing.T) {
 	}
 	select {
 	case gotNotice := <-pushCh:
-		if gotNotice != bigNotice {
-			t.Fatalf("push payload mismatch: len=%d, want %d", len(gotNotice), len(bigNotice))
+		if gotNotice != "admin:"+bigNotice {
+			t.Fatalf("push payload mismatch: len=%d", len(gotNotice))
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for server push")
+	}
+
+	// 7. Handler panic is recovered cleanly and returns sanitized INTERNAL_ERROR.
+	err = clientSess.Call(ctx, "boom.panic", map[string]string{"token": loginRes.Token}, nil)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeInternal || rpcErr.Message != "internal server error" {
+		t.Fatalf("expected sanitized INTERNAL_ERROR on handler panic, got %v", err)
 	}
 }

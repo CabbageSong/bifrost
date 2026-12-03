@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   FrameReassembler,
   FrameType,
@@ -15,18 +16,26 @@ import {
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-test('splitFrames and FrameReassembler enforce <=16KB frames and exact reassembly', () => {
+test('sdk/p2p-sdk.js and examples/hello-web/p2p-sdk.js stay byte-identical', () => {
+  const sdkBytes = fs.readFileSync(new URL('./p2p-sdk.js', import.meta.url));
+  const demoBytes = fs.readFileSync(new URL('../examples/hello-web/p2p-sdk.js', import.meta.url));
+  assert.equal(Buffer.compare(sdkBytes, demoBytes), 0, 'demo p2p-sdk.js drifted from sdk/p2p-sdk.js');
+});
+
+test('splitFrames and FrameReassembler enforce <=16KB frames, DataView inputs, and idle TTL refresh', () => {
   for (const size of [0, 1, MAX_CHUNK_PAYLOAD_SIZE, MAX_CHUNK_PAYLOAD_SIZE + 1, 90 * 1024]) {
     const payload = new Uint8Array(size);
     for (let i = 0; i < size; i++) payload[i] = i & 0xff;
 
     const frames = splitFrames(FrameType.RESP, true, 77, payload);
-    const reassembler = new FrameReassembler();
+    const reassembler = new FrameReassembler(4 * 1024 * 1024, 32, 100);
 
     let result = null;
     frames.forEach((f, idx) => {
       assert.ok(f.byteLength <= MAX_FRAME_SIZE, `frame ${idx} exceeded 16KB`);
-      const out = reassembler.push(f);
+      // Advance simulated time by 60ms per chunk (< 100ms idle TTL, but total > 100ms across 6 chunks)
+      // to verify idle TTL refreshes on every valid fragment!
+      const out = reassembler.push(f, 1000 + idx * 60);
       if (idx < frames.length - 1) {
         assert.equal(out, null);
       } else {
@@ -40,10 +49,17 @@ test('splitFrames and FrameReassembler enforce <=16KB frames and exact reassembl
     assert.equal(result.requestId, 77);
     assert.deepEqual(result.payload, payload);
   }
+
+  // Verify DataView input is preserved accurately without truncation.
+  const backing = new Uint8Array([9, 8, 7, 6, 5]).buffer;
+  const dv = new DataView(backing, 1, 3);
+  const dvFrames = splitFrames(FrameType.PING, true, 5, dv);
+  const msg = new FrameReassembler().push(dvFrames[0]);
+  assert.deepEqual(msg.payload, new Uint8Array([8, 7, 6]));
 });
 
-test('FrameReassembler rejects oversized, malformed, and flood frames', () => {
-  const r = new FrameReassembler(64 * 1024, 2);
+test('FrameReassembler rejects oversized, malformed, and flood frames, and prunes expired fragments', () => {
+  const r = new FrameReassembler(64 * 1024, 1, 50);
 
   assert.throws(() => r.push(new Uint8Array(MAX_FRAME_SIZE + 1)), { code: 'ERR_INVALID_FRAME' });
 
@@ -60,13 +76,21 @@ test('FrameReassembler rejects oversized, malformed, and flood frames', () => {
   view.setUint32(4, 1, false);
   view.setUint32(8, 100 * 1024 * 1024, false);
   assert.throws(() => r.push(huge), { code: 'ERR_MESSAGE_TOO_LARGE' });
+
+  // Fill inflight slot (maxInFlight = 1) at t=100, then let it expire at t=200 so a new stream succeeds.
+  const firstFrag = splitFrames(FrameType.REQ, false, 10, new Uint8Array(20000))[0];
+  assert.equal(r.push(firstFrag, 100), null);
+
+  const secondStreamFrames = splitFrames(FrameType.REQ, false, 11, new Uint8Array(20000));
+  assert.throws(() => r.push(secondStreamFrames[0], 120), { code: 'ERR_TOO_MANY_IN_FLIGHT' });
+  assert.equal(r.push(secondStreamFrames[0], 200), null);
 });
 
-test('sendFrameWithBackpressure pauses at HighWaterMark until bufferedamountlow', async () => {
+test('sendFrameWithBackpressure enforces <=16KB cap, pauses at HighWaterMark, and aborts cleanly', async () => {
   const listeners = new Map();
   const fakeDC = {
     readyState: 'open',
-    bufferedAmount: 0,
+    bufferedAmount: HIGH_WATER_MARK - 1024,
     sent: 0,
     send(frame) {
       this.sent++;
@@ -81,22 +105,110 @@ test('sendFrameWithBackpressure pauses at HighWaterMark until bufferedamountlow'
     },
   };
 
+  await assert.rejects(
+    () => sendFrameWithBackpressure(fakeDC, new Uint8Array(MAX_FRAME_SIZE + 1)),
+    { code: 'ERR_FRAME_TOO_LARGE' }
+  );
+
   let finished = false;
-  const p = sendFrameWithBackpressure(fakeDC, new Uint8Array(HIGH_WATER_MARK + 10)).then(() => {
+  const p = sendFrameWithBackpressure(fakeDC, new Uint8Array(4096)).then(() => {
     finished = true;
   });
 
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 15));
   assert.equal(finished, false, 'must stay paused while bufferedAmount >= HIGH_WATER_MARK');
 
   fakeDC.bufferedAmount = 32 * 1024;
   for (const fn of listeners.get('bufferedamountlow') || []) fn();
-
   await p;
   assert.equal(finished, true);
+
+  // AbortSignal immediately unblocks stalled backpressure wait without needing DC close event.
+  fakeDC.bufferedAmount = HIGH_WATER_MARK + 4096;
+  const ac = new AbortController();
+  const abortPromise = sendFrameWithBackpressure(fakeDC, new Uint8Array(1024), HIGH_WATER_MARK, ac.signal);
+  setTimeout(() => ac.abort(), 10);
+  await assert.rejects(() => abortPromise, { code: 'ERR_CHANNEL_CLOSED' });
 });
 
-test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binary, Push, and ICE failure', async () => {
+test('P2PClient close() during connecting rejects immediately and allows clean reconnect', async () => {
+  let attempt = 0;
+  let dcInstance = null;
+
+  class StalledThenGoodWS {
+    constructor() {
+      attempt++;
+      this.readyState = 1;
+      if (attempt === 2) {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'ready',
+              client_id: 'c_2',
+              room_id: 'demo',
+              ice_servers: [{ urls: ['  stun:stun.l.google.com:19302  '] }],
+            }),
+          });
+        });
+      }
+    }
+    send(str) {
+      const m = JSON.parse(str);
+      if (m.type === 'offer') {
+        this.onmessage?.({ data: JSON.stringify({ type: 'answer', sdp: 'v=0' }) });
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  class SimplePC {
+    constructor(cfg) {
+      this.cfg = cfg;
+    }
+    createDataChannel() {
+      dcInstance = {
+        readyState: 'connecting',
+        bufferedAmount: 0,
+        send() {},
+        close() {},
+      };
+      return dcInstance;
+    }
+    async createOffer() {
+      return { type: 'offer', sdp: 'v=0' };
+    }
+    async setLocalDescription() {}
+    async setRemoteDescription() {
+      queueMicrotask(() => {
+        dcInstance.readyState = 'open';
+        dcInstance.onopen?.();
+      });
+    }
+    close() {}
+  }
+
+  const client = new P2PClient({
+    signalUrl: 'ws://demo.example.com/_p2p/signal',
+    connectTimeoutMs: 10000,
+    WebSocketImpl: StalledThenGoodWS,
+    RTCPeerConnectionImpl: SimplePC,
+  });
+
+  const firstConnect = client.connect();
+  client.close();
+
+  await assert.rejects(() => firstConnect, { code: 'ERR_CLIENT_CLOSED' });
+  assert.equal(client.state, 'disconnected');
+
+  // Immediate reconnect must succeed without waiting 10s!
+  await client.connect();
+  assert.equal(client.state, 'connected');
+  client.close();
+});
+
+test('P2PClient connects (stripping TURN), tolerates empty/bad ICE, handles RPC, >16KB binary, and Push', async () => {
   let wsInstance = null;
   let pcInstance = null;
   let dcInstance = null;
@@ -115,7 +227,7 @@ test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binar
             client_id: 'c_mock1',
             room_id: 'demo',
             ice_servers: [
-              { urls: ['stun:stun.l.google.com:19302', 'turn:forbidden.relay:3478'] },
+              { urls: ['  stun:stun.l.google.com:19302 ', 'turn:forbidden.relay:3478'] },
             ],
           }),
         });
@@ -125,11 +237,23 @@ test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binar
       const msg = JSON.parse(str);
       this.sent.push(msg);
       if (msg.type === 'offer') {
-        // Send an early Trickle ICE candidate BEFORE answer to verify candidate buffering!
+        // Early candidate, empty end-of-candidates, and unsupported candidate that throws in addIceCandidate.
         this.onmessage?.({
           data: JSON.stringify({
             type: 'ice_candidate',
             candidate: { candidate: 'candidate:early 1 udp 1 127.0.0.1 9999 typ host' },
+          }),
+        });
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: 'ice_candidate',
+            candidate: { candidate: '' },
+          }),
+        });
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: 'ice_candidate',
+            candidate: { candidate: 'candidate:bad-throw' },
           }),
         });
         this.onmessage?.({
@@ -186,6 +310,9 @@ test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binar
     }
     async addIceCandidate(cand) {
       assert.ok(this.remoteDesc, 'addIceCandidate called before setRemoteDescription!');
+      if (cand.candidate.includes('bad-throw')) {
+        throw new Error('Unsupported candidate address family');
+      }
       this.addedCandidates.push(cand);
     }
     close() {
@@ -216,7 +343,7 @@ test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binar
           dcInstance.onmessage?.({ data: f.buffer });
         }
       } else if (req.method === 'img.thumb') {
-        const bin = new Uint8Array(45 * 1024); // 3 frames
+        const bin = new Uint8Array(45 * 1024);
         bin.fill(0x5a);
         for (const f of splitFrames(FrameType.RESP, true, msg.requestId, bin)) {
           dcInstance.onmessage?.({ data: f.buffer });
@@ -239,39 +366,33 @@ test('P2PClient connects (stripping TURN), handles Trickle ICE, RPC, >16KB binar
   assert.deepEqual(pcInstance.cfg.iceServers, [{ urls: ['stun:stun.l.google.com:19302'] }]);
   assert.equal(pcInstance.addedCandidates.length, 1);
 
-  // JSON RPC
   const login = await client.rpc('auth.login', { user: 'admin', pass: 'secret' });
   assert.equal(login.token, 'tok_123');
 
-  // Structured RPC Error
   await assert.rejects(() => client.rpc('fs.denied'), (err) => {
     assert.ok(err instanceof P2PError);
     assert.equal(err.code, 'UNAUTHORIZED');
     return true;
   });
 
-  // >16KB Binary RPC
   const thumb = await client.rpc('img.thumb', { id: 1 });
   assert.ok(thumb instanceof Uint8Array);
   assert.equal(thumb.byteLength, 45 * 1024);
   assert.equal(thumb[40000], 0x5a);
 
-  // Ping/Pong
   const pong = await client.ping('ping-body');
   assert.equal(dec.decode(pong), 'ping-body');
 
-  // Server Push (>16KB)
-  let pushed = null;
-  client.onPush('sys.metrics', (data) => {
-    pushed = data;
+  const pushPromise = new Promise((resolve) => {
+    client.onPush('sys.metrics', (data) => resolve(data));
   });
   const bigPush = enc.encode(JSON.stringify({ event: 'sys.metrics', data: { blob: 'x'.repeat(25000) } }));
   for (const f of splitFrames(FrameType.PUSH, false, 0, bigPush)) {
     dcInstance.onmessage?.({ data: f.buffer });
   }
+  const pushed = await pushPromise;
   assert.equal(pushed.blob.length, 25000);
 
-  // Simulate ICE failure transitions client to 'failed'
   pcInstance.iceConnectionState = 'failed';
   pcInstance.oniceconnectionstatechange();
   assert.equal(client.state, 'failed');

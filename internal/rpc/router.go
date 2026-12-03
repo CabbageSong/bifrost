@@ -40,6 +40,7 @@ type Request struct {
 	RequestID uint32
 	Method    string
 	Params    json.RawMessage
+	Subject   string
 }
 
 // DecodeParams unmarshals JSON request parameters into dst.
@@ -130,6 +131,8 @@ type tokenEntry struct {
 	expiresAt time.Time
 }
 
+const defaultMaxActiveTokens = 4096
+
 // TokenAuthenticator issues session tokens and provides an RPC authentication middleware
 // that blocks unauthenticated calls prior to auth.login.
 type TokenAuthenticator struct {
@@ -137,6 +140,7 @@ type TokenAuthenticator struct {
 	publicMethods map[string]struct{}
 	tokens        map[string]tokenEntry
 	defaultTTL    time.Duration
+	maxTokens     int
 }
 
 // NewTokenAuthenticator creates a token authenticator with the specified public (unauthenticated) methods.
@@ -155,6 +159,7 @@ func NewTokenAuthenticator(defaultTTL time.Duration, publicMethods ...string) *T
 		publicMethods: pub,
 		tokens:        make(map[string]tokenEntry),
 		defaultTTL:    defaultTTL,
+		maxTokens:     defaultMaxActiveTokens,
 	}
 }
 
@@ -168,10 +173,33 @@ func (ta *TokenAuthenticator) IssueToken(sess *Session, subject string) string {
 	now := time.Now()
 	exp := now.Add(ta.defaultTTL)
 
+	var prevSessToken string
+	if sess != nil {
+		prevSessToken = sess.AuthToken()
+	}
+
 	ta.mu.Lock()
+	if prevSessToken != "" {
+		delete(ta.tokens, prevSessToken)
+	}
 	for k, v := range ta.tokens {
 		if now.After(v.expiresAt) {
 			delete(ta.tokens, k)
+		}
+	}
+	if len(ta.tokens) >= ta.maxTokens {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range ta.tokens {
+			if first || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+				first = false
+			}
+		}
+		if !first {
+			delete(ta.tokens, oldestKey)
 		}
 	}
 	ta.tokens[tok] = tokenEntry{
@@ -223,8 +251,13 @@ func (ta *TokenAuthenticator) Middleware() Middleware {
 				tokenToCheck = sess.AuthToken()
 			}
 
-			if _, valid := ta.ValidateToken(tokenToCheck); !valid {
+			subject, valid := ta.ValidateToken(tokenToCheck)
+			if !valid {
 				return Response{}, NewError(ErrCodeUnauthorized, "authentication required")
+			}
+			req.Subject = subject
+			if sess != nil && sess.AuthToken() == "" {
+				sess.SetAuthToken(tokenToCheck, subject)
 			}
 			return next(ctx, sess, req)
 		}
@@ -249,6 +282,6 @@ func toWireError(err error) Error {
 	}
 	return Error{
 		Code:    ErrCodeInternal,
-		Message: err.Error(),
+		Message: "internal server error",
 	}
 }

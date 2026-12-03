@@ -2,7 +2,7 @@
 
 项目分为四个阶段渐进落地，每个阶段均具备独立可验证的交付物与自动化测试。
 
-## 阶段一：信令与静态托管骨架（当前阶段）
+## 阶段一：信令与静态托管骨架（已完成）
 
 **目标**：打通 Server 与 Host 的完整注册、鉴权、静态包按需上传缓存、子域名静态托管（含 SPA 回退）以及 Client ↔ Server ↔ Host 的 WebSocket 信令透明转发。
 
@@ -20,7 +20,7 @@
   * 访问 `room_id.example.com/` 返回 `index.html`，访问 `/settings/user` 自动回退 `index.html`，访问 `/missing.js` 返回 `404`。
   * Client 连接 `/_p2p/signal` 后可与在线 Host 完成 `offer` / `answer` / `ice_candidate` 双向转发。
 
-## 阶段二：WebRTC P2P 建联与控制流 RPC
+## 阶段二：WebRTC P2P 建联与控制流 RPC（已完成）
 
 **目标**：接入 Host 端 WebRTC 引擎（如 `pion/webrtc`）与浏览器端 `p2p-sdk.js`，跑通纯 P2P 建联与 `rpc` 控制信道。
 

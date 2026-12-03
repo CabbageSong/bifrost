@@ -36,6 +36,8 @@ func TestValidatePureSTUNRejectsTURN(t *testing.T) {
 	for _, bad := range []string{
 		"turn:turn.example.com:3478",
 		"turns:turn.example.com:5349",
+		"stun://stun.example.com:19302",
+		"stun:stun.example.com:19302?transport=udp",
 		"http://example.com",
 		"stun:",
 	} {
@@ -91,6 +93,11 @@ func (f *fakeDataChannel) drainTo(n uint64) {
 func TestBackpressureWriterPausesAboveHighWater(t *testing.T) {
 	fake := &fakeDataChannel{}
 	w := NewBackpressureWriterWithThresholds(fake, 64, 256)
+
+	// Frames > 16 KiB must be rejected outright.
+	if err := w.Send(context.Background(), make([]byte, MaxDataChannelFrameBytes+1)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
+	}
 
 	done := make(chan error, 1)
 	go func() {
@@ -402,5 +409,10 @@ func TestEndToEndWebRTCP2PDataChannelRPC(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for P2P push event")
+	}
+
+	// Duplicate offer for an already active client_id must be rejected.
+	if dupErr := hostP2P.HandleOffer(ready.ClientID, offer.SDP); !errors.Is(dupErr, ErrDuplicateOffer) {
+		t.Fatalf("expected ErrDuplicateOffer, got %v", dupErr)
 	}
 }

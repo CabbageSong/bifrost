@@ -181,10 +181,14 @@ func buildHostRPCRouter(hostID, username, password string) *rpc.Router {
 		}), nil
 	})
 
-	router.Handle("host.info", func(_ context.Context, sess *rpc.Session, _ *rpc.Request) (rpc.Response, error) {
+	router.Handle("host.info", func(_ context.Context, sess *rpc.Session, req *rpc.Request) (rpc.Response, error) {
+		user := req.Subject
+		if user == "" {
+			user = sess.Subject()
+		}
 		return rpc.JSONResponse(map[string]any{
 			"host_id": hostID,
-			"user":    sess.Subject(),
+			"user":    user,
 		}), nil
 	})
 

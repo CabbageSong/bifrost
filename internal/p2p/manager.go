@@ -28,8 +28,9 @@ const (
 )
 
 var (
-	ErrTURNForbidden = errors.New("TURN relay servers are strictly forbidden; only stun:/stuns: URLs are allowed")
-	ErrTooManyPeers  = errors.New("maximum concurrent WebRTC peers reached")
+	ErrTURNForbidden  = errors.New("TURN relay servers are strictly forbidden; only stun:/stuns: URLs are allowed")
+	ErrTooManyPeers   = errors.New("maximum concurrent WebRTC peers reached")
+	ErrDuplicateOffer = errors.New("duplicate SDP offer for existing client_id")
 )
 
 // ParseSTUNServers validates and converts STUN URL strings into webrtc.ICEServer entries.
@@ -67,18 +68,19 @@ func ValidateICEServers(servers []webrtc.ICEServer) error {
 	return nil
 }
 
-// ValidateICEURL verifies u is a valid stun: or stuns: URI and never turn:/turns:.
+// ValidateICEURL verifies u is a valid RFC 7064 stun: or stuns: URI and never turn:/turns:.
 func ValidateICEURL(u string) error {
-	lower := strings.ToLower(strings.TrimSpace(u))
+	trimmed := strings.TrimSpace(u)
+	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
 		return fmt.Errorf("%w: %q", ErrTURNForbidden, u)
 	}
 	if !strings.HasPrefix(lower, "stun:") && !strings.HasPrefix(lower, "stuns:") {
 		return fmt.Errorf("unsupported ICE server URL scheme in %q (must be stun: or stuns:)", u)
 	}
-	rest := lower[strings.IndexByte(lower, ':')+1:]
-	if strings.TrimSpace(rest) == "" {
-		return fmt.Errorf("empty STUN host in %q", u)
+	rest := trimmed[strings.IndexByte(trimmed, ':')+1:]
+	if rest == "" || strings.HasPrefix(rest, "//") || strings.ContainsAny(rest, "/?# \t\r\n") {
+		return fmt.Errorf("invalid STUN URI authority in %q", u)
 	}
 	return nil
 }
@@ -164,9 +166,10 @@ func (p *Peer) Close() error {
 		p.closed.Store(true)
 		p.stopTimers()
 
-		p.rpcMu.RLock()
+		p.rpcMu.Lock()
 		sess := p.rpcSess
-		p.rpcMu.RUnlock()
+		p.rpcSess = nil
+		p.rpcMu.Unlock()
 		if sess != nil {
 			_ = sess.Close()
 		}
@@ -198,6 +201,7 @@ func (p *Peer) stopTimers() {
 // Manager manages Host-side pure-P2P WebRTC PeerConnections and attaches RPC control sessions.
 type Manager struct {
 	cfg Config
+	api *webrtc.API
 	log *log.Logger
 
 	signalMu   sync.RWMutex
@@ -228,8 +232,20 @@ func NewManager(cfg Config) (*Manager, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+
+	// Bound per-peer SCTP receive buffer (512 KiB) and use an empty MediaEngine
+	// (data-channels only) to prevent memory amplification by unauthenticated peers.
+	var se webrtc.SettingEngine
+	se.SetSCTPMaxReceiveBufferSize(512 * 1024)
+	me := &webrtc.MediaEngine{}
+	api := webrtc.NewAPI(
+		webrtc.WithSettingEngine(se),
+		webrtc.WithMediaEngine(me),
+	)
+
 	return &Manager{
 		cfg:        cfg,
+		api:        api,
 		log:        logger,
 		signalSend: cfg.SignalSend,
 		peers:      make(map[string]*Peer),
@@ -276,18 +292,22 @@ func (m *Manager) HandleOffer(clientID, sdp string) error {
 		return errors.New("missing client_id or offer sdp")
 	}
 
-	m.mu.Lock()
-	oldPeer := m.peers[clientID]
-	if oldPeer == nil && len(m.peers) >= m.cfg.MaxPeers {
-		m.mu.Unlock()
+	m.mu.RLock()
+	_, dup := m.peers[clientID]
+	full := len(m.peers) >= m.cfg.MaxPeers
+	m.mu.RUnlock()
+	if dup {
+		return ErrDuplicateOffer
+	}
+	if full {
 		return ErrTooManyPeers
 	}
 
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{
+	// Construct PeerConnection (including DTLS certificate generation) outside m.mu.
+	pc, err := m.api.NewPeerConnection(webrtc.Configuration{
 		ICEServers: m.cfg.ICEServers,
 	})
 	if err != nil {
-		m.mu.Unlock()
 		return fmt.Errorf("create peer connection: %w", err)
 	}
 
@@ -295,6 +315,18 @@ func (m *Manager) HandleOffer(clientID, sdp string) error {
 		id:  clientID,
 		pc:  pc,
 		mgr: m,
+	}
+
+	m.mu.Lock()
+	if _, exists := m.peers[clientID]; exists {
+		m.mu.Unlock()
+		_ = pc.Close()
+		return ErrDuplicateOffer
+	}
+	if len(m.peers) >= m.cfg.MaxPeers {
+		m.mu.Unlock()
+		_ = pc.Close()
+		return ErrTooManyPeers
 	}
 	peer.timerMu.Lock()
 	peer.handshakeTimer = time.AfterFunc(m.cfg.HandshakeTimeout, func() {
@@ -304,13 +336,8 @@ func (m *Manager) HandleOffer(clientID, sdp string) error {
 		}
 	})
 	peer.timerMu.Unlock()
-
 	m.peers[clientID] = peer
 	m.mu.Unlock()
-
-	if oldPeer != nil {
-		_ = oldPeer.Close()
-	}
 
 	m.setupPeerCallbacks(peer)
 
@@ -350,7 +377,8 @@ func (m *Manager) HandleOffer(clientID, sdp string) error {
 		ClientID: clientID,
 		SDP:      answer.SDP,
 	}); err != nil {
-		m.log.Printf("peer %s send answer failed: %v", clientID, err)
+		_ = peer.Close()
+		return fmt.Errorf("send answer signal: %w", err)
 	}
 	return nil
 }
@@ -469,7 +497,7 @@ func (m *Manager) setupPeerCallbacks(peer *Peer) {
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		switch state {
-		case webrtc.PeerConnectionStateConnected:
+		case webrtc.PeerConnectionStateConnecting, webrtc.PeerConnectionStateConnected:
 			peer.timerMu.Lock()
 			if peer.disconnectTimer != nil {
 				peer.disconnectTimer.Stop()
@@ -480,12 +508,19 @@ func (m *Manager) setupPeerCallbacks(peer *Peer) {
 		case webrtc.PeerConnectionStateDisconnected:
 			peer.timerMu.Lock()
 			if peer.disconnectTimer == nil && !peer.closed.Load() {
-				peer.disconnectTimer = time.AfterFunc(m.cfg.DisconnectedGrace, func() {
+				var t *time.Timer
+				t = time.AfterFunc(m.cfg.DisconnectedGrace, func() {
+					peer.timerMu.Lock()
+					if peer.disconnectTimer == t {
+						peer.disconnectTimer = nil
+					}
+					peer.timerMu.Unlock()
 					if pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected {
 						m.log.Printf("peer %s remained disconnected past grace period, closing", peer.id)
 						_ = peer.Close()
 					}
 				})
+				peer.disconnectTimer = t
 			}
 			peer.timerMu.Unlock()
 
@@ -495,7 +530,17 @@ func (m *Manager) setupPeerCallbacks(peer *Peer) {
 	})
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if peer.closed.Load() {
+			_ = dc.Close()
+			return
+		}
 		if dc.Label() == LabelRPC {
+			if !dc.Ordered() || dc.MaxPacketLifeTime() != nil || dc.MaxRetransmits() != nil {
+				m.log.Printf("peer %s opened unordered/unreliable rpc channel, rejecting", peer.id)
+				_ = dc.Close()
+				_ = peer.Close()
+				return
+			}
 			if !peer.rpcBound.CompareAndSwap(false, true) {
 				// Reject duplicate "rpc" control channels from the same peer.
 				_ = dc.Close()
@@ -526,10 +571,20 @@ func (m *Manager) attachRPCChannel(peer *Peer, dc *webrtc.DataChannel) {
 	sess.SetMeta(sessionMetaPeerKey, peer)
 
 	peer.rpcMu.Lock()
+	if peer.closed.Load() {
+		peer.rpcMu.Unlock()
+		bpWriter.NotifyClosed()
+		_ = sess.Close()
+		_ = dc.Close()
+		return
+	}
 	peer.rpcSess = sess
 	peer.rpcMu.Unlock()
 
 	dc.OnOpen(func() {
+		if peer.closed.Load() {
+			return
+		}
 		peer.rpcReady.Store(true)
 		peer.timerMu.Lock()
 		if peer.handshakeTimer != nil {
@@ -543,6 +598,11 @@ func (m *Manager) attachRPCChannel(peer *Peer, dc *webrtc.DataChannel) {
 	})
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			m.log.Printf("peer %s sent non-binary frame on rpc channel, closing peer", peer.id)
+			_ = peer.Close()
+			return
+		}
 		if err := sess.HandleRawFrame(msg.Data); err != nil {
 			m.log.Printf("peer %s rpc protocol error (%v), closing peer", peer.id, err)
 			_ = peer.Close()
