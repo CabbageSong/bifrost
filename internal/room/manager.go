@@ -201,13 +201,18 @@ func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (clientID s
 	return clientID, r.HostConn, nil
 }
 
-// RemoveClient removes a browser signaling connection from an online room.
-func (m *Manager) RemoveClient(roomID, clientID string) *ws.Conn {
+// RemoveClient removes a browser signaling connection from an online room
+// only if clientConn still belongs to the currently active room session.
+func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws.Conn {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	r, ok := m.onlineRooms[roomID]
 	if !ok {
+		return nil
+	}
+	cur, exists := r.Clients[clientID]
+	if !exists || cur != clientConn {
 		return nil
 	}
 	delete(r.Clients, clientID)

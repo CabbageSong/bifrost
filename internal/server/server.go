@@ -251,7 +251,7 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 	}
 
 	defer func() {
-		if hc := s.rooms.RemoveClient(roomID, clientID); hc != nil {
+		if hc := s.rooms.RemoveClient(roomID, clientID, conn); hc != nil {
 			_ = hc.WriteJSON(protocol.Message{
 				Type:     protocol.TypeClientDisconnected,
 				ClientID: clientID,
