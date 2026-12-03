@@ -490,19 +490,23 @@ test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256
     close() {}
   }
 
-  const fileBytes = crypto.randomBytes(MAX_STREAM_CHUNK_SIZE * 3 + 512); // ~49.6 KB across 4 stream frames
+  const fileBytes = crypto.randomBytes(700 * 1024 + 512); // > 655 KiB to trigger WINDOW_UPDATE + batch coalescing!
   const goodSHA = new Uint8Array(crypto.createHash('sha256').update(fileBytes).digest());
 
   const hostReasm = new FrameReassembler();
+  let rpcCount = 0;
   function onHostRPC(frame) {
     const msg = hostReasm.push(frame);
     if (!msg || msg.type !== FrameType.REQ) return;
+    rpcCount++;
     const req = JSON.parse(dec.decode(msg.payload));
     let meta;
     if (req.method === 'fs.download') {
       meta = { stream_id: 'good_1', filename: 'archive.tar', size: fileBytes.length, mime: 'application/x-tar' };
     } else if (req.method === 'fs.corrupt') {
       meta = { stream_id: 'bad_sha', filename: 'corrupt.bin', size: fileBytes.length };
+    } else if (req.method === 'fs.truncated') {
+      meta = { stream_id: 'trunc_1', filename: 'trunc.bin', size: fileBytes.length + 100 };
     } else if (req.method === 'log.tail') {
       meta = { stream_id: 'live_log', filename: 'app.log', size: 0 };
     }
@@ -512,13 +516,17 @@ test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256
     }
   }
 
-  function pumpMockHostStream(label, dc) {
-    if (label === 'stream:good_1' || label === 'stream:bad_sha') {
+  async function pumpMockHostStream(label, dc) {
+    if (label === 'stream:good_1' || label === 'stream:bad_sha' || label === 'stream:trunc_1') {
       for (let off = 0; off < fileBytes.length; off += MAX_STREAM_CHUNK_SIZE) {
         const slice = fileBytes.subarray(off, Math.min(off + MAX_STREAM_CHUNK_SIZE, fileBytes.length));
         const df = encodeStreamData(slice);
         assert.ok(df.byteLength <= MAX_FRAME_SIZE);
         dc.onmessage?.({ data: df.buffer });
+        // Yield periodically so async disk consumer runs concurrently and emits WINDOW_UPDATE!
+        if (off > 0 && off % (MAX_STREAM_CHUNK_SIZE * 10) === 0) {
+          await new Promise((r) => setTimeout(r, 1));
+        }
       }
       const sum = label === 'stream:bad_sha' ? new Uint8Array(32).fill(0xff) : goodSHA;
       dc.onmessage?.({ data: encodeStreamEOF(sum).buffer });
@@ -537,50 +545,68 @@ test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256
   await client.connect();
 
   // 1. Non-Chromium environment (no window.showSaveFilePicker) MUST throw ERR_UNSUPPORTED_BROWSER without fallback.
+  delete globalThis.window;
   await assert.rejects(
     () => client.downloadStream({ method: 'fs.download', params: { path: '/archive.tar' } }),
     (err) => err instanceof P2PError && err.code === 'ERR_UNSUPPORTED_BROWSER'
   );
+  assert.equal(rpcCount, 0, 'unsupported browser check must fail BEFORE sending any RPC');
 
-  // 2. Simulated Chromium File System Access API streams chunks to disk and verifies EOF SHA-256.
+  // 2. Real globalThis.window.showSaveFilePicker preserves Window WebIDL `this` receiver,
+  // runs synchronously BEFORE RPC (preserving Chromium User Gesture), sends WINDOW_UPDATE, and coalesces writes!
   const writtenChunks = [];
   let closed = false;
   let aborted = false;
   let lastProgress = null;
+  let pickerCalledBeforeRPC = false;
 
-  const mockPicker = async ({ suggestedName }) => {
-    assert.equal(suggestedName, 'archive.tar');
-    return {
-      async createWritable() {
-        return {
-          async write(chunk) {
-            writtenChunks.push(Buffer.from(chunk));
-          },
-          async close() {
-            closed = true;
-          },
-          async abort() {
-            aborted = true;
-          },
-        };
-      },
-    };
+  globalThis.window = {
+    async showSaveFilePicker({ suggestedName }) {
+      assert.equal(this, globalThis.window, 'showSaveFilePicker must be invoked with window receiver');
+      assert.equal(suggestedName, 'archive.tar');
+      pickerCalledBeforeRPC = rpcCount === 0;
+      return {
+        async createWritable() {
+          return {
+            async write(chunk) {
+              writtenChunks.push(Buffer.from(chunk));
+            },
+            async close() {
+              closed = true;
+            },
+            async abort() {
+              aborted = true;
+            },
+          };
+        },
+      };
+    },
   };
 
-  const res = await client.downloadStream({
-    method: 'fs.download',
-    params: { path: '/archive.tar' },
-    showSaveFilePicker: mockPicker,
-    onProgress: (p) => {
-      lastProgress = p;
-    },
-  });
+  try {
+    const res = await client.downloadStream({
+      method: 'fs.download',
+      params: { path: '/dir/archive.tar' },
+      onProgress: (p) => {
+        lastProgress = p;
+      },
+    });
 
-  assert.equal(res.bytesWritten, fileBytes.length);
-  assert.equal(closed, true);
-  assert.equal(aborted, false);
-  assert.deepEqual(lastProgress, { receivedBytes: fileBytes.length, totalBytes: fileBytes.length });
-  assert.equal(Buffer.compare(Buffer.concat(writtenChunks), fileBytes), 0);
+    assert.equal(pickerCalledBeforeRPC, true, 'picker must fire in user-gesture frame prior to RPC');
+    assert.equal(res.bytesWritten, fileBytes.length);
+    assert.equal(closed, true);
+    assert.equal(aborted, false);
+    assert.ok(writtenChunks.length < 10, `expected coalesced writes (<10), got ${writtenChunks.length}`);
+    assert.deepEqual(lastProgress, { receivedBytes: fileBytes.length, totalBytes: fileBytes.length });
+    assert.equal(Buffer.compare(Buffer.concat(writtenChunks), fileBytes), 0);
+
+    // Verify client sent WINDOW_UPDATE (0x04) credit replenishment back to Host!
+    const goodDC = streamChannels.get('stream:good_1');
+    const winFrames = goodDC.sentFrames.map((f) => parseStreamFrame(f)).filter((p) => p.type === StreamFrameType.WINDOW);
+    assert.ok(winFrames.length >= 1, 'expected at least 1 WINDOW_UPDATE frame over >512KiB stream');
+  } finally {
+    delete globalThis.window;
+  }
 
   // 3. Corrupted EOF SHA-256 calls writable.abort() so partial/corrupted files are never committed!
   let badAborted = false;
@@ -604,7 +630,29 @@ test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256
   );
   assert.equal(badAborted, true);
 
-  // 4. openReadStream async iterator + early break sends ABORT frame and closes DataChannel.
+  // 4. Truncated stream (actual bytes < declared meta.size) rejects with ERR_STREAM_TRUNCATED and aborts writable!
+  let truncAborted = false;
+  await assert.rejects(
+    () =>
+      client.downloadStream({
+        method: 'fs.truncated',
+        showSaveFilePicker: async () => ({
+          async createWritable() {
+            return {
+              async write() {},
+              async close() {},
+              async abort() {
+                truncAborted = true;
+              },
+            };
+          },
+        }),
+      }),
+    { code: 'ERR_STREAM_TRUNCATED' }
+  );
+  assert.equal(truncAborted, true);
+
+  // 5. openReadStream async iterator + early break sends ABORT frame and closes DataChannel.
   const logStream = await client.openReadStream('log.tail', {});
   const receivedLines = [];
   for await (const chunk of logStream) {

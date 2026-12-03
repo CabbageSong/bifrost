@@ -9,6 +9,10 @@ export const MAX_STREAM_CHUNK_SIZE = MAX_FRAME_SIZE - 1; // 16383 bytes
 export const LOW_WATER_MARK = 64 * 1024; // 64 KiB
 export const HIGH_WATER_MARK = 256 * 1024; // 256 KiB
 
+export const INITIAL_STREAM_WINDOW_BYTES = 4 * 1024 * 1024; // 4 MiB initial receiver window
+export const STREAM_WINDOW_ACK_STEP = 512 * 1024; // 512 KiB credit replenishment step
+export const DOWNLOAD_WRITE_BATCH_BYTES = 256 * 1024; // 256 KiB disk write coalescing cap
+
 export const DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_MAX_IN_FLIGHT = 32;
 export const DEFAULT_REASSEMBLY_TTL_MS = 30 * 1000; // 30s idle fragment timeout
@@ -32,6 +36,7 @@ export const StreamFrameType = Object.freeze({
   DATA: 0x01,
   EOF: 0x02,
   ABORT: 0x03,
+  WINDOW: 0x04,
 });
 
 const KNOWN_FLAGS_MASK = FrameFlags.MORE_FRAGMENTS | FrameFlags.IS_BINARY;
@@ -248,6 +253,18 @@ export function encodeStreamAbort(reason = 'stream aborted') {
   return frame;
 }
 
+export function encodeStreamWindow(deltaBytes) {
+  const delta = deltaBytes >>> 0;
+  if (delta === 0) {
+    throw new P2PError('ERR_INVALID_STREAM_FRAME', 'WINDOW_UPDATE delta must be > 0');
+  }
+  const frame = new Uint8Array(5);
+  const view = new DataView(frame.buffer);
+  view.setUint8(0, StreamFrameType.WINDOW);
+  view.setUint32(1, delta, false);
+  return frame;
+}
+
 export function parseStreamFrame(rawInput) {
   let raw;
   try {
@@ -283,6 +300,17 @@ export function parseStreamFrame(rawInput) {
     }
     case StreamFrameType.ABORT: {
       return { type, reason: textDecoder.decode(body) || 'stream aborted by peer' };
+    }
+    case StreamFrameType.WINDOW: {
+      if (body.byteLength !== 4) {
+        throw new P2PError('ERR_INVALID_STREAM_FRAME', `Invalid WINDOW_UPDATE length ${body.byteLength}`);
+      }
+      const view = new DataView(body.buffer, body.byteOffset, 4);
+      const delta = view.getUint32(0, false);
+      if (delta === 0) {
+        throw new P2PError('ERR_INVALID_STREAM_FRAME', 'Zero WINDOW_UPDATE delta');
+      }
+      return { type, delta };
     }
     default:
       throw new P2PError('ERR_INVALID_STREAM_FRAME', `Unknown stream frame type 0x${type.toString(16)}`);
@@ -566,6 +594,16 @@ export async function sendFrameWithBackpressure(dc, frame, highWater = HIGH_WATE
       }
     });
   }
+}
+
+function inferFilenameFromParams(params) {
+  if (!params || typeof params !== 'object') return '';
+  const candidate = params.filename || params.name || params.path;
+  if (typeof candidate !== 'string' || !candidate.trim()) return '';
+  const normalized = candidate.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  const base = idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  return base && base !== '.' && base !== '..' ? base : '';
 }
 
 function sanitizeSTUNServers(iceServers) {
@@ -1092,6 +1130,10 @@ export class P2PClient {
     if (!meta || typeof meta.stream_id !== 'string' || !meta.stream_id) {
       throw new P2PError('ERR_BAD_STREAM_META', 'RPC did not return a valid stream_id');
     }
+    if (options.signal?.aborted) {
+      this._abortUnusedStreamTicket(meta.stream_id, 'stream cancelled during negotiation');
+      throw new P2PError('ERR_STREAM_ABORTED', 'Stream cancelled during negotiation');
+    }
 
     return this._attachReadStream(meta, options);
   }
@@ -1101,6 +1143,7 @@ export class P2PClient {
       throw new P2PError('ERR_NOT_CONNECTED', 'P2P connection closed before opening stream channel');
     }
 
+    const expectedSize = typeof meta.size === 'number' && meta.size > 0 ? meta.size : 0;
     const dc = this._pc.createDataChannel(`stream:${meta.stream_id}`, { ordered: true });
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
@@ -1108,10 +1151,13 @@ export class P2PClient {
     const hasher = new IncrementalSHA256();
     const queue = [];
     let bufferedBytes = 0;
+    let totalReceivedBytes = 0;
+    let unackedConsumedBytes = 0;
     let waitingResolver = null;
     let doneEOF = false;
     let fatalErr = null;
     let closedByUs = false;
+    let pendingAbortOnOpen = null;
     let iteratorConsumed = false;
 
     const streamHandle = {
@@ -1125,10 +1171,22 @@ export class P2PClient {
       failStream(new P2PError('ERR_STREAM_TIMEOUT', `Stream "${meta.stream_id}" DataChannel open timed out`), true);
     }, openTimeoutMs);
 
-    const clearOpenTimer = () => {
+    // Guard against unconsumed openReadStream handles leaking resources if never iterated.
+    let unconsumedTimer = setTimeout(() => {
+      unconsumedTimer = null;
+      if (!iteratorConsumed && !doneEOF && !fatalErr) {
+        failStream(new P2PError('ERR_STREAM_TIMEOUT', 'Stream was not consumed within timeout'), true);
+      }
+    }, openTimeoutMs);
+
+    const clearTimers = () => {
       if (openTimer !== null) {
         clearTimeout(openTimer);
         openTimer = null;
+      }
+      if (unconsumedTimer !== null) {
+        clearTimeout(unconsumedTimer);
+        unconsumedTimer = null;
       }
     };
 
@@ -1140,13 +1198,58 @@ export class P2PClient {
       }
     };
 
+    const acknowledgeConsumed = (bytesCount) => {
+      if (doneEOF || fatalErr || closedByUs) return;
+      unackedConsumedBytes += bytesCount;
+      if (unackedConsumedBytes >= STREAM_WINDOW_ACK_STEP && dc.readyState === 'open') {
+        const grant = unackedConsumedBytes;
+        unackedConsumedBytes = 0;
+        try {
+          dc.send(encodeStreamWindow(grant));
+        } catch {
+          // Ignore send error if channel is closing.
+        }
+      }
+    };
+
     const closeChannel = (sendAbortReason = null) => {
       if (closedByUs) return;
-      closedByUs = true;
-      clearOpenTimer();
+      clearTimers();
       this._activeStreams.delete(streamHandle);
       options.signal?.removeEventListener('abort', onExternalAbort);
 
+      // If cancelling while still connecting, wait briefly for open to deliver ABORT to Host.
+      if (sendAbortReason && dc.readyState === 'connecting') {
+        closedByUs = true;
+        pendingAbortOnOpen = sendAbortReason;
+        dc.onmessage = null;
+        const abortFallback = setTimeout(() => {
+          dc.onopen = null;
+          dc.onclose = null;
+          dc.onerror = null;
+          try {
+            dc.close();
+          } catch {
+            // Ignore.
+          }
+        }, 3000);
+        dc.onopen = () => {
+          clearTimeout(abortFallback);
+          try {
+            dc.send(encodeStreamAbort(pendingAbortOnOpen));
+          } catch {
+            // Ignore.
+          }
+          try {
+            dc.close();
+          } catch {
+            // Ignore.
+          }
+        };
+        return;
+      }
+
+      closedByUs = true;
       dc.onopen = null;
       dc.onmessage = null;
       dc.onclose = null;
@@ -1187,9 +1290,18 @@ export class P2PClient {
     }
 
     dc.onopen = () => {
-      clearOpenTimer();
-      if (fatalErr && !closedByUs) {
-        closeChannel(fatalErr.message);
+      if (openTimer !== null) {
+        clearTimeout(openTimer);
+        openTimer = null;
+      }
+      if (unackedConsumedBytes >= STREAM_WINDOW_ACK_STEP && !doneEOF && !fatalErr) {
+        const grant = unackedConsumedBytes;
+        unackedConsumedBytes = 0;
+        try {
+          dc.send(encodeStreamWindow(grant));
+        } catch {
+          // Ignore.
+        }
       }
     };
 
@@ -1198,7 +1310,7 @@ export class P2PClient {
     };
 
     dc.onclose = () => {
-      clearOpenTimer();
+      clearTimers();
       this._activeStreams.delete(streamHandle);
       if (!doneEOF && !fatalErr) {
         fatalErr = new P2PError('ERR_STREAM_CLOSED', 'Stream DataChannel closed before EOF');
@@ -1218,6 +1330,14 @@ export class P2PClient {
 
       if (parsed.type === StreamFrameType.DATA) {
         const chunk = parsed.payload;
+        totalReceivedBytes += chunk.byteLength;
+        if (expectedSize > 0 && totalReceivedBytes > expectedSize) {
+          failStream(
+            new P2PError('ERR_STREAM_TRUNCATED', `Stream exceeded declared size ${expectedSize}`),
+            true
+          );
+          return;
+        }
         if (bufferedBytes + chunk.byteLength > this.maxStreamBufferBytes) {
           failStream(
             new P2PError('ERR_STREAM_BUFFER_OVERFLOW', 'Stream consumer fell behind safety buffer limit'),
@@ -1233,6 +1353,16 @@ export class P2PClient {
       }
 
       if (parsed.type === StreamFrameType.EOF) {
+        if (expectedSize > 0 && totalReceivedBytes !== expectedSize) {
+          failStream(
+            new P2PError(
+              'ERR_STREAM_TRUNCATED',
+              `Stream ended at ${totalReceivedBytes} bytes, expected ${expectedSize}`
+            ),
+            false
+          );
+          return;
+        }
         if (parsed.sha256) {
           const actualDigest = hasher.digest();
           if (!bytesEqual(actualDigest, parsed.sha256)) {
@@ -1255,10 +1385,12 @@ export class P2PClient {
       failStream(new P2PError('ERR_STREAM_ABORTED', reason), true);
     };
 
+    const coalescedMaxBytes = options.coalesceBytes > 0 ? options.coalesceBytes : 0;
+
     return {
       streamId: meta.stream_id,
       filename: meta.filename || '',
-      size: typeof meta.size === 'number' ? meta.size : 0,
+      size: expectedSize,
       mime: meta.mime || 'application/octet-stream',
       cancel,
       [Symbol.asyncIterator]() {
@@ -1266,12 +1398,37 @@ export class P2PClient {
           throw new P2PError('ERR_INVALID_STATE', 'Stream async iterator can only be consumed once');
         }
         iteratorConsumed = true;
+        if (unconsumedTimer !== null) {
+          clearTimeout(unconsumedTimer);
+          unconsumedTimer = null;
+        }
         return {
           async next() {
             while (true) {
               if (queue.length > 0) {
+                if (coalescedMaxBytes > 0 && queue.length > 1 && queue[0].byteLength < coalescedMaxBytes) {
+                  let batchLen = 0;
+                  let count = 0;
+                  while (count < queue.length && batchLen + queue[count].byteLength <= coalescedMaxBytes) {
+                    batchLen += queue[count].byteLength;
+                    count++;
+                  }
+                  if (count > 1) {
+                    const merged = new Uint8Array(batchLen);
+                    let offset = 0;
+                    for (let i = 0; i < count; i++) {
+                      const part = queue.shift();
+                      merged.set(part, offset);
+                      offset += part.byteLength;
+                    }
+                    bufferedBytes -= batchLen;
+                    acknowledgeConsumed(batchLen);
+                    return { value: merged, done: false };
+                  }
+                }
                 const chunk = queue.shift();
                 bufferedBytes -= chunk.byteLength;
+                acknowledgeConsumed(chunk.byteLength);
                 return { value: chunk, done: false };
               }
               if (fatalErr) {
@@ -1308,8 +1465,11 @@ export class P2PClient {
           // Ignore.
         }
       }, 3000);
+      const cleanupTimer = () => clearTimeout(timer);
+      dc.onclose = cleanupTimer;
+      dc.onerror = cleanupTimer;
       dc.onopen = () => {
-        clearTimeout(timer);
+        cleanupTimer();
         try {
           dc.send(encodeStreamAbort(reason));
         } catch {
@@ -1335,18 +1495,23 @@ export class P2PClient {
       suggestedName,
       fileHandle: providedHandle = null,
       showSaveFilePicker: customPicker = null,
+      pickerAfterRpc = false,
       onProgress = null,
       signal = null,
       timeoutMs,
       streamOpenTimeoutMs,
     } = options;
 
-    const picker = customPicker || globalThis.window?.showSaveFilePicker;
-    if (!providedHandle && typeof picker !== 'function') {
+    const hasCustomPicker = typeof customPicker === 'function';
+    const hasWindowPicker = typeof globalThis.window?.showSaveFilePicker === 'function';
+    if (!providedHandle && !hasCustomPicker && !hasWindowPicker) {
       throw new P2PError(
         'ERR_UNSUPPORTED_BROWSER',
         'File System Access API is required; please use a Chromium-based browser'
       );
+    }
+    if (this.state !== 'connected' || !this._pc) {
+      throw new P2PError('ERR_NOT_CONNECTED', 'P2P client is not connected');
     }
     if (typeof method !== 'string' || !method) {
       throw new P2PError('ERR_INVALID_ARGUMENT', 'downloadStream requires a non-empty RPC method');
@@ -1355,20 +1520,47 @@ export class P2PClient {
       throw new P2PError('ERR_STREAM_ABORTED', 'Download cancelled before start');
     }
 
+    // Preserve Window WebIDL receiver binding on real Chromium browsers!
+    const invokePicker = hasCustomPicker
+      ? (pickerOpts) => customPicker(pickerOpts)
+      : (pickerOpts) => globalThis.window.showSaveFilePicker(pickerOpts);
+
+    const inferredName = suggestedName || inferFilenameFromParams(params);
+    let handle = providedHandle;
+
+    // Invoke showSaveFilePicker immediately in the synchronous user-gesture frame whenever possible
+    // so Chromium Transient User Activation never expires during slow RPC round-trips, and user time
+    // spent browsing folders never consumes Host's stream ticket timeout!
+    if (!handle && !pickerAfterRpc) {
+      handle = await invokePicker({
+        suggestedName: inferredName || 'download.bin',
+      });
+      if (signal?.aborted) {
+        throw new P2PError('ERR_STREAM_ABORTED', 'Download cancelled');
+      }
+    }
+
     const meta = await this.rpc(method, params, { timeoutMs });
     if (!meta || typeof meta.stream_id !== 'string' || !meta.stream_id) {
       throw new P2PError('ERR_BAD_STREAM_META', 'RPC did not return a valid stream_id');
     }
+    if (signal?.aborted) {
+      this._abortUnusedStreamTicket(meta.stream_id, 'download cancelled');
+      throw new P2PError('ERR_STREAM_ABORTED', 'Download cancelled');
+    }
 
-    let handle = providedHandle;
     if (!handle) {
       try {
-        handle = await picker({
-          suggestedName: suggestedName || meta.filename || 'download.bin',
+        handle = await invokePicker({
+          suggestedName: suggestedName || meta.filename || inferredName || 'download.bin',
         });
       } catch (pickerErr) {
         this._abortUnusedStreamTicket(meta.stream_id, 'file save picker cancelled');
         throw pickerErr;
+      }
+      if (signal?.aborted) {
+        this._abortUnusedStreamTicket(meta.stream_id, 'download cancelled');
+        throw new P2PError('ERR_STREAM_ABORTED', 'Download cancelled');
       }
     }
 
@@ -1381,10 +1573,14 @@ export class P2PClient {
     }
 
     let receivedBytes = 0;
-    const totalBytes = typeof meta.size === 'number' ? meta.size : 0;
+    const totalBytes = typeof meta.size === 'number' && meta.size > 0 ? meta.size : 0;
 
     try {
-      const stream = this._attachReadStream(meta, { signal, streamOpenTimeoutMs });
+      const stream = this._attachReadStream(meta, {
+        signal,
+        streamOpenTimeoutMs,
+        coalesceBytes: DOWNLOAD_WRITE_BATCH_BYTES,
+      });
       for await (const chunk of stream) {
         await writable.write(chunk);
         receivedBytes += chunk.byteLength;
@@ -1399,7 +1595,7 @@ export class P2PClient {
       await writable.close();
       return {
         streamId: meta.stream_id,
-        filename: meta.filename || suggestedName || '',
+        filename: meta.filename || inferredName || '',
         bytesWritten: receivedBytes,
       };
     } catch (err) {

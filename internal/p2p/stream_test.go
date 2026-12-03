@@ -57,6 +57,18 @@ func TestStreamFrameEncodeDecodeAndBounds(t *testing.T) {
 	if err != nil || ft != StreamFrameAbort || string(body) != "disk read failed" {
 		t.Fatalf("ParseStreamFrame ABORT got (%d, %q, %v)", ft, string(body), err)
 	}
+
+	winFrame, err := EncodeStreamWindow(524288)
+	if err != nil || len(winFrame) != 5 {
+		t.Fatalf("EncodeStreamWindow got len=%d err=%v", len(winFrame), err)
+	}
+	ft, body, err = ParseStreamFrame(winFrame)
+	if err != nil || ft != StreamFrameWindow || len(body) != 4 {
+		t.Fatalf("ParseStreamFrame WINDOW_UPDATE got (%d, len=%d, %v)", ft, len(body), err)
+	}
+	if _, err := EncodeStreamWindow(0); !errors.Is(err, ErrInvalidStreamFrame) {
+		t.Fatalf("expected ErrInvalidStreamFrame on 0 window delta, got %v", err)
+	}
 }
 
 type trackedReadCloser struct {
@@ -325,6 +337,7 @@ func TestEndToEnd32MBStreamWithConcurrentRPCAndClientAbort(t *testing.T) {
 	}
 
 	var gotBytes int64
+	var unackedBytes int64
 	gotHasher := sha256.New()
 	eofResult := make(chan []byte, 1)
 	streamErr := make(chan error, 1)
@@ -341,8 +354,15 @@ func TestEndToEnd32MBStreamWithConcurrentRPCAndClientAbort(t *testing.T) {
 		}
 		switch ft {
 		case StreamFrameData:
-			gotBytes += int64(len(body))
+			n := int64(len(body))
+			gotBytes += n
+			unackedBytes += n
 			_, _ = gotHasher.Write(body)
+			if unackedBytes >= StreamWindowAckStep {
+				wf, _ := EncodeStreamWindow(uint32(unackedBytes))
+				_ = streamDC.Send(wf)
+				unackedBytes = 0
+			}
 		case StreamFrameEOF:
 			cp := append([]byte(nil), body...)
 			eofResult <- cp

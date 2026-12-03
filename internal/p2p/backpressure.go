@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 const (
@@ -49,7 +50,11 @@ func NewBackpressureWriterWithThresholds(dc DataChannelLike, lowWater, highWater
 		lowWater = LowWaterMark
 	}
 	if highWater <= lowWater {
-		highWater = HighWaterMark
+		if HighWaterMark > lowWater {
+			highWater = HighWaterMark
+		} else {
+			highWater = lowWater * 2
+		}
 	}
 	w := &BackpressureWriter{
 		dc:        dc,
@@ -107,4 +112,49 @@ func (w *BackpressureWriter) Send(ctx context.Context, frame []byte) error {
 		}
 	}
 	return nil
+}
+
+// Flush waits until the DataChannel's bufferedAmount drains to zero, keeping alive as long as
+// progress is being made and aborting if stalled past stallTimeout or if ctx/channel closes.
+func (w *BackpressureWriter) Flush(ctx context.Context, stallTimeout time.Duration) error {
+	if stallTimeout <= 0 {
+		stallTimeout = 10 * time.Second
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.dc.BufferedAmount() == 0 {
+		return nil
+	}
+
+	w.dc.SetBufferedAmountLowThreshold(0)
+	defer w.dc.SetBufferedAmountLowThreshold(w.lowWater)
+
+	lastBuffered := w.dc.BufferedAmount()
+	lastProgress := time.Now()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		cur := w.dc.BufferedAmount()
+		if cur == 0 {
+			return nil
+		}
+		if cur < lastBuffered {
+			lastBuffered = cur
+			lastProgress = time.Now()
+		} else if time.Since(lastProgress) > stallTimeout {
+			return errors.New("datachannel flush stalled")
+		}
+
+		select {
+		case <-w.lowCh:
+		case <-ticker.C:
+		case <-w.closeCh:
+			return ErrDataChannelClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }

@@ -108,13 +108,15 @@ Offset  Size    Field           Description
 
 ```text
 Offset  Size    Field           Description
-0       1       FrameType       0x01=DATA, 0x02=EOF, 0x03=ABORT
+0       1       FrameType       0x01=DATA, 0x02=EOF, 0x03=ABORT, 0x04=WINDOW_UPDATE
 1       N       Payload         DATA: 原始二进制分片 (<= 16383B)
                                 EOF: 可选 32 字节完整文件 SHA-256
                                 ABORT: UTF-8 错误描述
+                                WINDOW_UPDATE: 4 字节 uint32 Big-Endian 接收窗口增量字节数
 ```
 
-* 当 `EOF` 携带 32 字节 SHA-256 时，SDK 在流式落盘的同时增量计算全文 SHA-256 并自动校验；若校验不匹配则调用 `writable.abort()` 丢弃损坏文件并抛出 `ERR_CHECKSUM_MISMATCH`。
+* **双向背压与窗口流控**：除发送端监控 `dc.bufferedAmount`（256KB 高水位 / 64KB 低水位）外，流式通道内置应用层接收窗口流控（初始窗口 `4 MiB`，消费满 `512 KiB` 发送 `WINDOW_UPDATE` 补充信用），防止高速局域网下网络接收快于磁盘异步写入导致浏览器缓冲堆积。
+* 当 `EOF` 携带 32 字节 SHA-256 时，SDK 在流式落盘的同时增量计算全文 SHA-256 并自动校验；若校验不匹配或实际字节数与声明 `size` 不一致，则调用 `writable.abort()` 丢弃残缺文件并抛出错误。
 * 若客户端提前中止读取或取消保存对话框，客户端向 `stream:<stream_id>` 发送 `ABORT (0x03)` 帧并关闭通道，Host 立即释放对应的数据源句柄。
 
 ### 2.3 背压控制规范
