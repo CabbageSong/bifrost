@@ -1,14 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
   FrameReassembler,
   FrameType,
   HIGH_WATER_MARK,
+  IncrementalSHA256,
   MAX_CHUNK_PAYLOAD_SIZE,
   MAX_FRAME_SIZE,
+  MAX_STREAM_CHUNK_SIZE,
   P2PClient,
   P2PError,
+  StreamFrameType,
+  encodeStreamAbort,
+  encodeStreamData,
+  encodeStreamEOF,
+  parseStreamFrame,
   sendFrameWithBackpressure,
   splitFrames,
 } from './p2p-sdk.js';
@@ -396,4 +404,220 @@ test('P2PClient connects (stripping TURN), tolerates empty/bad ICE, handles RPC,
   pcInstance.iceConnectionState = 'failed';
   pcInstance.oniceconnectionstatechange();
   assert.equal(client.state, 'failed');
+});
+
+test('IncrementalSHA256 matches node:crypto across boundary sizes and arbitrary chunk splits', () => {
+  for (const len of [0, 1, 55, 56, 63, 64, 65, 128, 130 * 1024 + 7]) {
+    const data = crypto.randomBytes(len);
+    const want = new Uint8Array(crypto.createHash('sha256').update(data).digest());
+
+    const inc = new IncrementalSHA256();
+    let off = 0;
+    while (off < data.length) {
+      const step = Math.min(data.length - off, ((off * 13) % 97) + 1);
+      inc.update(data.subarray(off, off + step));
+      off += step;
+    }
+    assert.deepEqual(inc.digest(), want, `SHA-256 mismatch at length ${len}`);
+  }
+});
+
+test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256 verify, and aborts cleanly', async () => {
+  const streamChannels = new Map();
+  let rpcDC = null;
+
+  class StreamMockWS {
+    constructor() {
+      this.readyState = 1;
+      queueMicrotask(() => {
+        this.onmessage?.({
+          data: JSON.stringify({ type: 'ready', client_id: 'c_dl', room_id: 'demo', ice_servers: [] }),
+        });
+      });
+    }
+    send(s) {
+      if (JSON.parse(s).type === 'offer') {
+        this.onmessage?.({ data: JSON.stringify({ type: 'answer', sdp: 'v=0' }) });
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  class StreamMockPC {
+    createDataChannel(label) {
+      const dc = {
+        label,
+        readyState: 'connecting',
+        bufferedAmount: 0,
+        sentFrames: [],
+        closed: false,
+        send(frame) {
+          const bytes = new Uint8Array(frame);
+          this.sentFrames.push(bytes);
+          if (label === 'rpc') {
+            onHostRPC(bytes);
+          }
+        },
+        close() {
+          this.closed = true;
+          this.readyState = 'closed';
+        },
+      };
+      if (label === 'rpc') {
+        rpcDC = dc;
+      } else {
+        streamChannels.set(label, dc);
+        queueMicrotask(() => {
+          dc.readyState = 'open';
+          dc.onopen?.();
+          pumpMockHostStream(label, dc);
+        });
+      }
+      return dc;
+    }
+    async createOffer() {
+      return { type: 'offer', sdp: 'v=0' };
+    }
+    async setLocalDescription() {}
+    async setRemoteDescription() {
+      queueMicrotask(() => {
+        rpcDC.readyState = 'open';
+        rpcDC.onopen?.();
+      });
+    }
+    close() {}
+  }
+
+  const fileBytes = crypto.randomBytes(MAX_STREAM_CHUNK_SIZE * 3 + 512); // ~49.6 KB across 4 stream frames
+  const goodSHA = new Uint8Array(crypto.createHash('sha256').update(fileBytes).digest());
+
+  const hostReasm = new FrameReassembler();
+  function onHostRPC(frame) {
+    const msg = hostReasm.push(frame);
+    if (!msg || msg.type !== FrameType.REQ) return;
+    const req = JSON.parse(dec.decode(msg.payload));
+    let meta;
+    if (req.method === 'fs.download') {
+      meta = { stream_id: 'good_1', filename: 'archive.tar', size: fileBytes.length, mime: 'application/x-tar' };
+    } else if (req.method === 'fs.corrupt') {
+      meta = { stream_id: 'bad_sha', filename: 'corrupt.bin', size: fileBytes.length };
+    } else if (req.method === 'log.tail') {
+      meta = { stream_id: 'live_log', filename: 'app.log', size: 0 };
+    }
+    const resp = enc.encode(JSON.stringify(meta));
+    for (const f of splitFrames(FrameType.RESP, false, msg.requestId, resp)) {
+      rpcDC.onmessage?.({ data: f.buffer });
+    }
+  }
+
+  function pumpMockHostStream(label, dc) {
+    if (label === 'stream:good_1' || label === 'stream:bad_sha') {
+      for (let off = 0; off < fileBytes.length; off += MAX_STREAM_CHUNK_SIZE) {
+        const slice = fileBytes.subarray(off, Math.min(off + MAX_STREAM_CHUNK_SIZE, fileBytes.length));
+        const df = encodeStreamData(slice);
+        assert.ok(df.byteLength <= MAX_FRAME_SIZE);
+        dc.onmessage?.({ data: df.buffer });
+      }
+      const sum = label === 'stream:bad_sha' ? new Uint8Array(32).fill(0xff) : goodSHA;
+      dc.onmessage?.({ data: encodeStreamEOF(sum).buffer });
+    } else if (label === 'stream:live_log') {
+      for (let i = 0; i < 5; i++) {
+        dc.onmessage?.({ data: encodeStreamData(enc.encode(`line-${i}\n`)).buffer });
+      }
+    }
+  }
+
+  const client = new P2PClient({
+    signalUrl: 'ws://demo.example.com/_p2p/signal',
+    WebSocketImpl: StreamMockWS,
+    RTCPeerConnectionImpl: StreamMockPC,
+  });
+  await client.connect();
+
+  // 1. Non-Chromium environment (no window.showSaveFilePicker) MUST throw ERR_UNSUPPORTED_BROWSER without fallback.
+  await assert.rejects(
+    () => client.downloadStream({ method: 'fs.download', params: { path: '/archive.tar' } }),
+    (err) => err instanceof P2PError && err.code === 'ERR_UNSUPPORTED_BROWSER'
+  );
+
+  // 2. Simulated Chromium File System Access API streams chunks to disk and verifies EOF SHA-256.
+  const writtenChunks = [];
+  let closed = false;
+  let aborted = false;
+  let lastProgress = null;
+
+  const mockPicker = async ({ suggestedName }) => {
+    assert.equal(suggestedName, 'archive.tar');
+    return {
+      async createWritable() {
+        return {
+          async write(chunk) {
+            writtenChunks.push(Buffer.from(chunk));
+          },
+          async close() {
+            closed = true;
+          },
+          async abort() {
+            aborted = true;
+          },
+        };
+      },
+    };
+  };
+
+  const res = await client.downloadStream({
+    method: 'fs.download',
+    params: { path: '/archive.tar' },
+    showSaveFilePicker: mockPicker,
+    onProgress: (p) => {
+      lastProgress = p;
+    },
+  });
+
+  assert.equal(res.bytesWritten, fileBytes.length);
+  assert.equal(closed, true);
+  assert.equal(aborted, false);
+  assert.deepEqual(lastProgress, { receivedBytes: fileBytes.length, totalBytes: fileBytes.length });
+  assert.equal(Buffer.compare(Buffer.concat(writtenChunks), fileBytes), 0);
+
+  // 3. Corrupted EOF SHA-256 calls writable.abort() so partial/corrupted files are never committed!
+  let badAborted = false;
+  await assert.rejects(
+    () =>
+      client.downloadStream({
+        method: 'fs.corrupt',
+        showSaveFilePicker: async () => ({
+          async createWritable() {
+            return {
+              async write() {},
+              async close() {},
+              async abort() {
+                badAborted = true;
+              },
+            };
+          },
+        }),
+      }),
+    { code: 'ERR_CHECKSUM_MISMATCH' }
+  );
+  assert.equal(badAborted, true);
+
+  // 4. openReadStream async iterator + early break sends ABORT frame and closes DataChannel.
+  const logStream = await client.openReadStream('log.tail', {});
+  const receivedLines = [];
+  for await (const chunk of logStream) {
+    receivedLines.push(dec.decode(chunk));
+    if (receivedLines.length === 2) {
+      break; // Early exit must send ABORT frame to Host!
+    }
+  }
+  assert.deepEqual(receivedLines, ['line-0\n', 'line-1\n']);
+  const liveDC = streamChannels.get('stream:live_log');
+  assert.equal(liveDC.closed, true);
+  assert.equal(liveDC.sentFrames.length, 1);
+  assert.equal(parseStreamFrame(liveDC.sentFrames[0]).type, StreamFrameType.ABORT);
+
+  client.close();
 });

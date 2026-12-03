@@ -103,6 +103,8 @@ type Config struct {
 	ICEServers        []webrtc.ICEServer
 	Router            *rpc.Router
 	MaxPeers          int
+	MaxStreamsPerPeer int
+	StreamOpenTimeout time.Duration
 	HandshakeTimeout  time.Duration
 	DisconnectedGrace time.Duration
 	SignalCloseGrace  time.Duration
@@ -159,12 +161,28 @@ func (p *Peer) CreateDataChannel(label string, opts *webrtc.DataChannelInit) (*w
 	return p.pc.CreateDataChannel(label, opts)
 }
 
-// Close tears down the PeerConnection, RPC session, and associated timers.
+// RegisterReadStream registers an outbound stream source for this peer and returns metadata
+// with a unique stream_id for the browser client to open "stream:<stream_id>".
+func (p *Peer) RegisterReadStream(filename, mime string, size int64, rc io.ReadCloser, withSHA256 bool) (StreamMetadata, error) {
+	if p.mgr == nil || p.mgr.streams == nil {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		return StreamMetadata{}, errors.New("stream manager not initialized")
+	}
+	return p.mgr.streams.RegisterReadStream(p, filename, mime, size, rc, withSHA256)
+}
+
+// Close tears down the PeerConnection, RPC session, active streams, and associated timers.
 func (p *Peer) Close() error {
 	var err error
 	p.closeOnce.Do(func() {
 		p.closed.Store(true)
 		p.stopTimers()
+
+		if p.mgr != nil && p.mgr.streams != nil {
+			p.mgr.streams.CleanupPeer(p.id)
+		}
 
 		p.rpcMu.Lock()
 		sess := p.rpcSess
@@ -198,11 +216,12 @@ func (p *Peer) stopTimers() {
 	}
 }
 
-// Manager manages Host-side pure-P2P WebRTC PeerConnections and attaches RPC control sessions.
+// Manager manages Host-side pure-P2P WebRTC PeerConnections, RPC sessions, and dynamic stream channels.
 type Manager struct {
-	cfg Config
-	api *webrtc.API
-	log *log.Logger
+	cfg     Config
+	api     *webrtc.API
+	streams *StreamManager
+	log     *log.Logger
 
 	signalMu   sync.RWMutex
 	signalSend func(msg protocol.Message) error
@@ -246,10 +265,16 @@ func NewManager(cfg Config) (*Manager, error) {
 	return &Manager{
 		cfg:        cfg,
 		api:        api,
+		streams:    NewStreamManager(cfg.MaxStreamsPerPeer, cfg.StreamOpenTimeout),
 		log:        logger,
 		signalSend: cfg.SignalSend,
 		peers:      make(map[string]*Peer),
 	}, nil
+}
+
+// Streams returns the dynamic stream DataChannel manager.
+func (m *Manager) Streams() *StreamManager {
+	return m.streams
 }
 
 // SetSignalSender updates the callback used to send SDP answers and ICE candidates to Server.
@@ -550,6 +575,9 @@ func (m *Manager) setupPeerCallbacks(peer *Peer) {
 			return
 		}
 
+		if m.streams != nil && m.streams.HandleDataChannel(peer, dc) {
+			return
+		}
 		if m.cfg.OnDataChannel != nil {
 			m.cfg.OnDataChannel(peer, dc)
 		} else {

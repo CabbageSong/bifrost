@@ -4,6 +4,7 @@ export const PROTOCOL_VERSION = 0x01;
 export const HEADER_SIZE = 16;
 export const MAX_FRAME_SIZE = 16 * 1024; // 16384 bytes
 export const MAX_CHUNK_PAYLOAD_SIZE = MAX_FRAME_SIZE - HEADER_SIZE; // 16368 bytes
+export const MAX_STREAM_CHUNK_SIZE = MAX_FRAME_SIZE - 1; // 16383 bytes
 
 export const LOW_WATER_MARK = 64 * 1024; // 64 KiB
 export const HIGH_WATER_MARK = 256 * 1024; // 256 KiB
@@ -11,6 +12,7 @@ export const HIGH_WATER_MARK = 256 * 1024; // 256 KiB
 export const DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_MAX_IN_FLIGHT = 32;
 export const DEFAULT_REASSEMBLY_TTL_MS = 30 * 1000; // 30s idle fragment timeout
+export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB client consumer safety cap
 
 export const FrameType = Object.freeze({
   REQ: 0x01,
@@ -26,6 +28,12 @@ export const FrameFlags = Object.freeze({
   IS_BINARY: 0x02,
 });
 
+export const StreamFrameType = Object.freeze({
+  DATA: 0x01,
+  EOF: 0x02,
+  ABORT: 0x03,
+});
+
 const KNOWN_FLAGS_MASK = FrameFlags.MORE_FRAGMENTS | FrameFlags.IS_BINARY;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -36,6 +44,154 @@ export class P2PError extends Error {
     this.name = 'P2PError';
     this.code = code;
   }
+}
+
+// FIPS 180-4 incremental SHA-256 (constant ~256B memory regardless of stream size)
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export class IncrementalSHA256 {
+  constructor() {
+    this._h = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    this._block = new Uint8Array(64);
+    this._blockView = new DataView(this._block.buffer);
+    this._w = new Uint32Array(64);
+    this._bufLen = 0;
+    this._totalBytes = 0;
+    this._finalized = false;
+  }
+
+  update(chunkInput) {
+    if (this._finalized) {
+      throw new Error('SHA256 already finalized');
+    }
+    const data = toUint8Array(chunkInput);
+    let offset = 0;
+    let remaining = data.byteLength;
+    this._totalBytes += remaining;
+
+    if (this._bufLen > 0 && this._bufLen + remaining >= 64) {
+      const need = 64 - this._bufLen;
+      this._block.set(data.subarray(0, need), this._bufLen);
+      this._compressBlock(this._blockView, 0);
+      this._bufLen = 0;
+      offset += need;
+      remaining -= need;
+    }
+
+    if (remaining >= 64) {
+      const directView = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      while (remaining >= 64) {
+        this._compressBlock(directView, offset);
+        offset += 64;
+        remaining -= 64;
+      }
+    }
+
+    if (remaining > 0) {
+      this._block.set(data.subarray(offset, offset + remaining), this._bufLen);
+      this._bufLen += remaining;
+    }
+    return this;
+  }
+
+  digest() {
+    if (this._finalized) {
+      throw new Error('SHA256 already finalized');
+    }
+    this._finalized = true;
+
+    this._block[this._bufLen++] = 0x80;
+    if (this._bufLen > 56) {
+      this._block.fill(0, this._bufLen, 64);
+      this._compressBlock(this._blockView, 0);
+      this._bufLen = 0;
+    }
+    this._block.fill(0, this._bufLen, 56);
+
+    const highBits = Math.floor(this._totalBytes / 0x20000000) >>> 0;
+    const lowBits = (this._totalBytes << 3) >>> 0;
+    this._blockView.setUint32(56, highBits, false);
+    this._blockView.setUint32(60, lowBits, false);
+    this._compressBlock(this._blockView, 0);
+
+    const out = new Uint8Array(32);
+    const outView = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) {
+      outView.setUint32(i * 4, this._h[i], false);
+    }
+    return out;
+  }
+
+  _compressBlock(view, byteOffset) {
+    const w = this._w;
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(byteOffset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15];
+      const s0 = (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) >>> 0;
+      const y = w[i - 2];
+      const s1 = (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = this._h[0];
+    let b = this._h[1];
+    let c = this._h[2];
+    let d = this._h[3];
+    let e = this._h[4];
+    let f = this._h[5];
+    let g = this._h[6];
+    let h = this._h[7];
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    this._h[0] = (this._h[0] + a) >>> 0;
+    this._h[1] = (this._h[1] + b) >>> 0;
+    this._h[2] = (this._h[2] + c) >>> 0;
+    this._h[3] = (this._h[3] + d) >>> 0;
+    this._h[4] = (this._h[4] + e) >>> 0;
+    this._h[5] = (this._h[5] + f) >>> 0;
+    this._h[6] = (this._h[6] + g) >>> 0;
+    this._h[7] = (this._h[7] + h) >>> 0;
+  }
+}
+
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
 }
 
 function isValidFrameType(t) {
@@ -56,6 +212,81 @@ export function toUint8Array(input) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
   throw new P2PError('ERR_INVALID_ARGUMENT', 'Expected Uint8Array, ArrayBuffer, or ArrayBufferView');
+}
+
+export function encodeStreamData(chunkInput) {
+  const bytes = toUint8Array(chunkInput);
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_STREAM_CHUNK_SIZE) {
+    throw new P2PError('ERR_INVALID_STREAM_FRAME', `Stream DATA payload length ${bytes.byteLength} out of bounds [1, 16383]`);
+  }
+  const frame = new Uint8Array(1 + bytes.byteLength);
+  frame[0] = StreamFrameType.DATA;
+  frame.set(bytes, 1);
+  return frame;
+}
+
+export function encodeStreamEOF(sha256Bytes = null) {
+  if (sha256Bytes == null) {
+    return new Uint8Array([StreamFrameType.EOF]);
+  }
+  const sum = toUint8Array(sha256Bytes);
+  if (sum.byteLength !== 32) {
+    throw new P2PError('ERR_INVALID_STREAM_FRAME', 'Stream EOF SHA-256 digest must be 32 bytes');
+  }
+  const frame = new Uint8Array(33);
+  frame[0] = StreamFrameType.EOF;
+  frame.set(sum, 1);
+  return frame;
+}
+
+export function encodeStreamAbort(reason = 'stream aborted') {
+  const raw = textEncoder.encode(String(reason));
+  const slice = raw.byteLength > MAX_STREAM_CHUNK_SIZE ? raw.subarray(0, MAX_STREAM_CHUNK_SIZE) : raw;
+  const frame = new Uint8Array(1 + slice.byteLength);
+  frame[0] = StreamFrameType.ABORT;
+  frame.set(slice, 1);
+  return frame;
+}
+
+export function parseStreamFrame(rawInput) {
+  let raw;
+  try {
+    raw = toUint8Array(rawInput);
+  } catch {
+    throw new P2PError('ERR_INVALID_STREAM_FRAME', 'Stream frame must be binary buffer');
+  }
+  if (raw.byteLength < 1 || raw.byteLength > MAX_FRAME_SIZE) {
+    throw new P2PError('ERR_INVALID_STREAM_FRAME', `Stream frame length ${raw.byteLength} out of bounds [1, 16384]`);
+  }
+  const type = raw[0];
+  const body = raw.subarray(1);
+
+  switch (type) {
+    case StreamFrameType.DATA: {
+      if (body.byteLength === 0) {
+        throw new P2PError('ERR_INVALID_STREAM_FRAME', 'Empty stream DATA frame');
+      }
+      const copy = new Uint8Array(body.byteLength);
+      copy.set(body);
+      return { type, payload: copy };
+    }
+    case StreamFrameType.EOF: {
+      if (body.byteLength !== 0 && body.byteLength !== 32) {
+        throw new P2PError('ERR_INVALID_STREAM_FRAME', `Invalid EOF payload length ${body.byteLength}`);
+      }
+      let sha256 = null;
+      if (body.byteLength === 32) {
+        sha256 = new Uint8Array(32);
+        sha256.set(body);
+      }
+      return { type, sha256 };
+    }
+    case StreamFrameType.ABORT: {
+      return { type, reason: textDecoder.decode(body) || 'stream aborted by peer' };
+    }
+    default:
+      throw new P2PError('ERR_INVALID_STREAM_FRAME', `Unknown stream frame type 0x${type.toString(16)}`);
+  }
 }
 
 export function splitFrames(frameType, isBinary, requestId, payloadBytes, maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES) {
@@ -365,7 +596,9 @@ export class P2PClient {
     this.signalUrl = options.signalUrl || null;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15000;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30000;
+    this.streamOpenTimeoutMs = options.streamOpenTimeoutMs ?? 15000;
     this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+    this.maxStreamBufferBytes = options.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
     this.WebSocketImpl = options.WebSocketImpl || globalThis.WebSocket;
     this.RTCPeerConnectionImpl = options.RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
 
@@ -377,6 +610,7 @@ export class P2PClient {
     this._pushHandlers = new Map();
     this._pendingCalls = new Map();
     this._pendingPings = new Map();
+    this._activeStreams = new Set();
     this._nextRequestId = 1;
 
     this._frameWriteChain = Promise.resolve();
@@ -844,6 +1078,340 @@ export class P2PClient {
     });
   }
 
+  // Negotiates an isolated "stream:<stream_id>" DataChannel via RPC and returns an AsyncIterable
+  // yielding Uint8Array chunks with end-to-end SHA-256 verification (when EOF carries a 32B digest).
+  async openReadStream(method, params = {}, options = {}) {
+    if (this.state !== 'connected' || !this._pc) {
+      throw new P2PError('ERR_NOT_CONNECTED', 'P2P client is not connected');
+    }
+    if (options.signal?.aborted) {
+      throw new P2PError('ERR_STREAM_ABORTED', 'Stream cancelled before start');
+    }
+
+    const meta = await this.rpc(method, params, options);
+    if (!meta || typeof meta.stream_id !== 'string' || !meta.stream_id) {
+      throw new P2PError('ERR_BAD_STREAM_META', 'RPC did not return a valid stream_id');
+    }
+
+    return this._attachReadStream(meta, options);
+  }
+
+  _attachReadStream(meta, options = {}) {
+    if (!this._pc || this.state !== 'connected') {
+      throw new P2PError('ERR_NOT_CONNECTED', 'P2P connection closed before opening stream channel');
+    }
+
+    const dc = this._pc.createDataChannel(`stream:${meta.stream_id}`, { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
+
+    const hasher = new IncrementalSHA256();
+    const queue = [];
+    let bufferedBytes = 0;
+    let waitingResolver = null;
+    let doneEOF = false;
+    let fatalErr = null;
+    let closedByUs = false;
+    let iteratorConsumed = false;
+
+    const streamHandle = {
+      abort: (err) => failStream(err, false),
+    };
+    this._activeStreams.add(streamHandle);
+
+    const openTimeoutMs = options.streamOpenTimeoutMs ?? this.streamOpenTimeoutMs;
+    let openTimer = setTimeout(() => {
+      openTimer = null;
+      failStream(new P2PError('ERR_STREAM_TIMEOUT', `Stream "${meta.stream_id}" DataChannel open timed out`), true);
+    }, openTimeoutMs);
+
+    const clearOpenTimer = () => {
+      if (openTimer !== null) {
+        clearTimeout(openTimer);
+        openTimer = null;
+      }
+    };
+
+    const wakeConsumer = () => {
+      if (waitingResolver) {
+        const r = waitingResolver;
+        waitingResolver = null;
+        r();
+      }
+    };
+
+    const closeChannel = (sendAbortReason = null) => {
+      if (closedByUs) return;
+      closedByUs = true;
+      clearOpenTimer();
+      this._activeStreams.delete(streamHandle);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+
+      dc.onopen = null;
+      dc.onmessage = null;
+      dc.onclose = null;
+      dc.onerror = null;
+
+      if (sendAbortReason && dc.readyState === 'open') {
+        try {
+          dc.send(encodeStreamAbort(sendAbortReason));
+        } catch {
+          // Ignore send failure during teardown.
+        }
+      }
+      try {
+        dc.close();
+      } catch {
+        // Ignore close failure.
+      }
+    };
+
+    const failStream = (err, notifyPeerAbort = false) => {
+      if (doneEOF || fatalErr) return;
+      fatalErr = err instanceof P2PError ? err : new P2PError('ERR_STREAM_ABORTED', err?.message || 'Stream failed');
+      queue.length = 0;
+      bufferedBytes = 0;
+      closeChannel(notifyPeerAbort ? fatalErr.message : null);
+      wakeConsumer();
+    };
+
+    const onExternalAbort = () => {
+      failStream(new P2PError('ERR_STREAM_ABORTED', 'Stream cancelled by caller'), true);
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onExternalAbort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    dc.onopen = () => {
+      clearOpenTimer();
+      if (fatalErr && !closedByUs) {
+        closeChannel(fatalErr.message);
+      }
+    };
+
+    dc.onerror = () => {
+      failStream(new P2PError('ERR_STREAM_FAILED', 'Stream DataChannel error'), false);
+    };
+
+    dc.onclose = () => {
+      clearOpenTimer();
+      this._activeStreams.delete(streamHandle);
+      if (!doneEOF && !fatalErr) {
+        fatalErr = new P2PError('ERR_STREAM_CLOSED', 'Stream DataChannel closed before EOF');
+        wakeConsumer();
+      }
+    };
+
+    dc.onmessage = (ev) => {
+      if (doneEOF || fatalErr) return;
+      let parsed;
+      try {
+        parsed = parseStreamFrame(ev.data);
+      } catch (err) {
+        failStream(err, true);
+        return;
+      }
+
+      if (parsed.type === StreamFrameType.DATA) {
+        const chunk = parsed.payload;
+        if (bufferedBytes + chunk.byteLength > this.maxStreamBufferBytes) {
+          failStream(
+            new P2PError('ERR_STREAM_BUFFER_OVERFLOW', 'Stream consumer fell behind safety buffer limit'),
+            true
+          );
+          return;
+        }
+        hasher.update(chunk);
+        queue.push(chunk);
+        bufferedBytes += chunk.byteLength;
+        wakeConsumer();
+        return;
+      }
+
+      if (parsed.type === StreamFrameType.EOF) {
+        if (parsed.sha256) {
+          const actualDigest = hasher.digest();
+          if (!bytesEqual(actualDigest, parsed.sha256)) {
+            failStream(new P2PError('ERR_CHECKSUM_MISMATCH', 'Stream SHA-256 digest mismatch at EOF'), false);
+            return;
+          }
+        }
+        doneEOF = true;
+        closeChannel(null);
+        wakeConsumer();
+        return;
+      }
+
+      if (parsed.type === StreamFrameType.ABORT) {
+        failStream(new P2PError('ERR_STREAM_ABORTED', parsed.reason), false);
+      }
+    };
+
+    const cancel = (reason = 'stream cancelled') => {
+      failStream(new P2PError('ERR_STREAM_ABORTED', reason), true);
+    };
+
+    return {
+      streamId: meta.stream_id,
+      filename: meta.filename || '',
+      size: typeof meta.size === 'number' ? meta.size : 0,
+      mime: meta.mime || 'application/octet-stream',
+      cancel,
+      [Symbol.asyncIterator]() {
+        if (iteratorConsumed) {
+          throw new P2PError('ERR_INVALID_STATE', 'Stream async iterator can only be consumed once');
+        }
+        iteratorConsumed = true;
+        return {
+          async next() {
+            while (true) {
+              if (queue.length > 0) {
+                const chunk = queue.shift();
+                bufferedBytes -= chunk.byteLength;
+                return { value: chunk, done: false };
+              }
+              if (fatalErr) {
+                throw fatalErr;
+              }
+              if (doneEOF) {
+                return { value: undefined, done: true };
+              }
+              await new Promise((resolve) => {
+                waitingResolver = resolve;
+              });
+            }
+          },
+          async return() {
+            if (!doneEOF && !fatalErr) {
+              cancel('consumer stopped reading stream');
+            }
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+  }
+
+  _abortUnusedStreamTicket(streamId, reason) {
+    if (!this._pc || this.state !== 'connected' || !streamId) return;
+    try {
+      const dc = this._pc.createDataChannel(`stream:${streamId}`, { ordered: true });
+      dc.binaryType = 'arraybuffer';
+      const timer = setTimeout(() => {
+        try {
+          dc.close();
+        } catch {
+          // Ignore.
+        }
+      }, 3000);
+      dc.onopen = () => {
+        clearTimeout(timer);
+        try {
+          dc.send(encodeStreamAbort(reason));
+        } catch {
+          // Ignore.
+        }
+        try {
+          dc.close();
+        } catch {
+          // Ignore.
+        }
+      };
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
+  // Streams a large file directly to disk via Chromium's File System Access API (zero Blob buffering, anti-OOM).
+  // Throws ERR_UNSUPPORTED_BROWSER immediately without fallback if window.showSaveFilePicker is unavailable.
+  async downloadStream(options = {}) {
+    const {
+      method,
+      params = {},
+      suggestedName,
+      fileHandle: providedHandle = null,
+      showSaveFilePicker: customPicker = null,
+      onProgress = null,
+      signal = null,
+      timeoutMs,
+      streamOpenTimeoutMs,
+    } = options;
+
+    const picker = customPicker || globalThis.window?.showSaveFilePicker;
+    if (!providedHandle && typeof picker !== 'function') {
+      throw new P2PError(
+        'ERR_UNSUPPORTED_BROWSER',
+        'File System Access API is required; please use a Chromium-based browser'
+      );
+    }
+    if (typeof method !== 'string' || !method) {
+      throw new P2PError('ERR_INVALID_ARGUMENT', 'downloadStream requires a non-empty RPC method');
+    }
+    if (signal?.aborted) {
+      throw new P2PError('ERR_STREAM_ABORTED', 'Download cancelled before start');
+    }
+
+    const meta = await this.rpc(method, params, { timeoutMs });
+    if (!meta || typeof meta.stream_id !== 'string' || !meta.stream_id) {
+      throw new P2PError('ERR_BAD_STREAM_META', 'RPC did not return a valid stream_id');
+    }
+
+    let handle = providedHandle;
+    if (!handle) {
+      try {
+        handle = await picker({
+          suggestedName: suggestedName || meta.filename || 'download.bin',
+        });
+      } catch (pickerErr) {
+        this._abortUnusedStreamTicket(meta.stream_id, 'file save picker cancelled');
+        throw pickerErr;
+      }
+    }
+
+    let writable;
+    try {
+      writable = await handle.createWritable();
+    } catch (openErr) {
+      this._abortUnusedStreamTicket(meta.stream_id, 'failed to open writable file stream');
+      throw openErr;
+    }
+
+    let receivedBytes = 0;
+    const totalBytes = typeof meta.size === 'number' ? meta.size : 0;
+
+    try {
+      const stream = this._attachReadStream(meta, { signal, streamOpenTimeoutMs });
+      for await (const chunk of stream) {
+        await writable.write(chunk);
+        receivedBytes += chunk.byteLength;
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({ receivedBytes, totalBytes });
+          } catch {
+            // Ignore progress callback exceptions.
+          }
+        }
+      }
+      await writable.close();
+      return {
+        streamId: meta.stream_id,
+        filename: meta.filename || suggestedName || '',
+        bytesWritten: receivedBytes,
+      };
+    } catch (err) {
+      try {
+        await writable.abort();
+      } catch {
+        // Ignore abort cleanup error.
+      }
+      throw err;
+    }
+  }
+
   close() {
     this._connSeq++;
     const closeErr = new P2PError('ERR_CLIENT_CLOSED', 'Client closed');
@@ -877,6 +1445,13 @@ export class P2PClient {
     this._frameWriteChain = Promise.resolve();
     this._pushChain = Promise.resolve();
 
+    const err = reasonErr || new P2PError('ERR_DISCONNECTED', 'Connection closed');
+
+    for (const s of Array.from(this._activeStreams)) {
+      s.abort(err);
+    }
+    this._activeStreams.clear();
+
     this._closeSignalingWS();
 
     if (this._rpcDC) {
@@ -905,7 +1480,6 @@ export class P2PClient {
       }
     }
 
-    const err = reasonErr || new P2PError('ERR_DISCONNECTED', 'Connection closed');
     for (const [, pending] of this._pendingCalls) {
       clearTimeout(pending.timer);
       pending.reject(err);

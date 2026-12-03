@@ -104,7 +104,7 @@ Offset  Size    Field           Description
 
 ### 2.2 流式信道（Label: `stream:<stream_id>`）
 
-先通过 `rpc` 通道协商流元数据（获取 `stream_id`、`filename`、`size`、`mime`），随后在独立 DataChannel 上传输原始流帧：
+先通过 `rpc` 通道协商流元数据（获取 `stream_id`、`filename`、`size`、`mime`），随后由 Client 主动创建可靠有序的独立 DataChannel（`pc.createDataChannel("stream:" + stream_id, { ordered: true })`）开始传输原始流帧：
 
 ```text
 Offset  Size    Field           Description
@@ -113,6 +113,9 @@ Offset  Size    Field           Description
                                 EOF: 可选 32 字节完整文件 SHA-256
                                 ABORT: UTF-8 错误描述
 ```
+
+* 当 `EOF` 携带 32 字节 SHA-256 时，SDK 在流式落盘的同时增量计算全文 SHA-256 并自动校验；若校验不匹配则调用 `writable.abort()` 丢弃损坏文件并抛出 `ERR_CHECKSUM_MISMATCH`。
+* 若客户端提前中止读取或取消保存对话框，客户端向 `stream:<stream_id>` 发送 `ABORT (0x03)` 帧并关闭通道，Host 立即释放对应的数据源句柄。
 
 ### 2.3 背压控制规范
 
