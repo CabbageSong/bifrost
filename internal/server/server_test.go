@@ -354,3 +354,61 @@ func TestKeepaliveKeepsHealthyHostAndEvictsDeadHost(t *testing.T) {
 	}
 	t.Fatal("silent dead host was not evicted after PongTimeout")
 }
+
+func TestDisconnectedHostBeforeUploadDoesNotLeaveZombieRoom(t *testing.T) {
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("zombie-check"), 0o644)
+	zipBytes, bundleSHA, _ := bundle.PackDir(webDir)
+
+	rooms, _ := room.NewManager(map[string]string{"demo": hostID})
+	store, _ := bundle.NewStore(t.TempDir())
+	srv := New(Config{
+		BaseDomain: "example.com",
+		Logger:     log.New(io.Discard, "", 0),
+	}, rooms, store)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	sig, _ := auth.SignRegistration(hostKey, bundleSHA, now)
+	_ = hostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now,
+		Signature:    sig,
+	})
+
+	var reply protocol.Message
+	if err := hostConn.ReadJSON(&reply); err != nil || reply.Type != protocol.TypeUploadRequired {
+		t.Fatalf("expected upload_required, got %+v (err=%v)", reply, err)
+	}
+
+	// Close host WS before uploading bundle.
+	_ = hostConn.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+reply.UploadURL, bytes.NewReader(zipBytes))
+	upReq.Header.Set("X-Upload-Token", reply.UploadToken)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode == http.StatusOK {
+		t.Fatalf("expected upload to be rejected after host disconnect, got 200")
+	}
+
+	if _, err := rooms.GetBundleSHA("demo"); !strings.Contains(err.Error(), "offline") {
+		t.Fatalf("expected room to stay offline, got %v", err)
+	}
+}

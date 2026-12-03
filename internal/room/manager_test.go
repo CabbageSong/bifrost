@@ -79,3 +79,44 @@ func TestRemoveClientDoesNotLeakAcrossReplacedRoomSession(t *testing.T) {
 		t.Fatalf("expected nil hostConn when removing client from replaced session, got %v", hc)
 	}
 }
+
+func TestDisconnectRevokesUploadTokenAndPreventsZombieActivation(t *testing.T) {
+	key, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := auth.EncodeHostID(&key.PublicKey)
+
+	mgr, err := NewManager(map[string]string{"demo": hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	// Case 1: Host disconnects BEFORE upload token is consumed -> token must be revoked.
+	hostConn1 := &ws.Conn{}
+	mgr.TrackHostConn(hostConn1)
+	tok1 := mgr.IssueUploadToken("demo", hostID, sha, hostConn1, time.Minute)
+	mgr.DeactivateRoom("demo", hostConn1)
+
+	if _, err := mgr.ConsumeUploadToken(tok1); !errors.Is(err, ErrInvalidUploadToken) {
+		t.Fatalf("expected upload token to be revoked on disconnect, got %v", err)
+	}
+
+	// Case 2: Host disconnects AFTER token is consumed (mid-upload) -> ActivateUploadedRoom must fail.
+	hostConn2 := &ws.Conn{}
+	mgr.TrackHostConn(hostConn2)
+	tok2 := mgr.IssueUploadToken("demo", hostID, sha, hostConn2, time.Minute)
+	pending, err := mgr.ConsumeUploadToken(tok2)
+	if err != nil {
+		t.Fatalf("ConsumeUploadToken failed: %v", err)
+	}
+	mgr.DeactivateRoom("demo", hostConn2)
+
+	if err := mgr.ActivateUploadedRoom(pending); !errors.Is(err, ErrHostDisconnected) {
+		t.Fatalf("expected ErrHostDisconnected, got %v", err)
+	}
+	if _, err := mgr.GetBundleSHA("demo"); !errors.Is(err, ErrRoomOffline) {
+		t.Fatalf("room must remain offline, got %v", err)
+	}
+}

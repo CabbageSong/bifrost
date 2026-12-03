@@ -23,6 +23,7 @@ var (
 	ErrHostNotBound       = errors.New("host_id is not bound to any room")
 	ErrRoomOffline        = errors.New("room is offline")
 	ErrInvalidUploadToken = errors.New("invalid or expired upload token")
+	ErrHostDisconnected   = errors.New("host signaling connection closed before activation")
 )
 
 // ClientSession represents an active browser signaling connection with an isolated outbound queue.
@@ -53,11 +54,12 @@ type PendingUpload struct {
 
 // Manager maintains static room bindings, active rooms, and pending uploads.
 type Manager struct {
-	mu           sync.RWMutex
-	roomToHost   map[string]string
-	hostToRoom   map[string]string
-	onlineRooms  map[string]*OnlineRoom
-	uploadTokens map[string]*PendingUpload
+	mu             sync.RWMutex
+	roomToHost     map[string]string
+	hostToRoom     map[string]string
+	onlineRooms    map[string]*OnlineRoom
+	uploadTokens   map[string]*PendingUpload
+	connectedHosts map[*ws.Conn]struct{}
 }
 
 // NewManager constructs a room Manager from a room_id -> host_id map.
@@ -82,10 +84,11 @@ func NewManager(bindings map[string]string) (*Manager, error) {
 	}
 
 	return &Manager{
-		roomToHost:   roomToHost,
-		hostToRoom:   hostToRoom,
-		onlineRooms:  make(map[string]*OnlineRoom),
-		uploadTokens: make(map[string]*PendingUpload),
+		roomToHost:     roomToHost,
+		hostToRoom:     hostToRoom,
+		onlineRooms:    make(map[string]*OnlineRoom),
+		uploadTokens:   make(map[string]*PendingUpload),
+		connectedHosts: make(map[*ws.Conn]struct{}),
 	}, nil
 }
 
@@ -137,10 +140,47 @@ func (m *Manager) IsBoundRoom(roomID string) bool {
 	return ok
 }
 
+// TrackHostConn records an authenticated host WebSocket session as live.
+func (m *Manager) TrackHostConn(hostConn *ws.Conn) {
+	if hostConn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.connectedHosts[hostConn] = struct{}{}
+	m.mu.Unlock()
+}
+
 // ActivateRoom marks a room online with the specified bundle SHA-256 and host connection.
 // If an older host connection was active for the same room, it is closed.
 func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn) {
 	m.mu.Lock()
+	if hostConn != nil {
+		m.connectedHosts[hostConn] = struct{}{}
+	}
+	old := m.assignOnlineRoomLocked(roomID, hostID, bundleSHA256, hostConn)
+	m.mu.Unlock()
+
+	closeReplacedRoom(old, hostConn)
+}
+
+// ActivateUploadedRoom activates a room after bundle upload only if the originating
+// host WebSocket session is still connected, preventing zombie room activation.
+func (m *Manager) ActivateUploadedRoom(p *PendingUpload) error {
+	m.mu.Lock()
+	if p.HostConn != nil {
+		if _, alive := m.connectedHosts[p.HostConn]; !alive {
+			m.mu.Unlock()
+			return ErrHostDisconnected
+		}
+	}
+	old := m.assignOnlineRoomLocked(p.RoomID, p.HostID, p.BundleSHA256, p.HostConn)
+	m.mu.Unlock()
+
+	closeReplacedRoom(old, p.HostConn)
+	return nil
+}
+
+func (m *Manager) assignOnlineRoomLocked(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn) *OnlineRoom {
 	old := m.onlineRooms[roomID]
 	m.onlineRooms[roomID] = &OnlineRoom{
 		RoomID:       roomID,
@@ -149,9 +189,11 @@ func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws
 		HostConn:     hostConn,
 		Clients:      make(map[string]*ClientSession),
 	}
-	m.mu.Unlock()
+	return old
+}
 
-	if old != nil && old.HostConn != nil && old.HostConn != hostConn {
+func closeReplacedRoom(old *OnlineRoom, newHostConn *ws.Conn) {
+	if old != nil && old.HostConn != nil && old.HostConn != newHostConn {
 		_ = old.HostConn.Close()
 		for _, c := range old.Clients {
 			_ = c.Conn.Close()
@@ -159,9 +201,18 @@ func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws
 	}
 }
 
-// DeactivateRoom marks a room offline if hostConn matches the currently active connection.
+// DeactivateRoom marks a room offline if hostConn matches the currently active connection,
+// and revokes any unconsumed upload tokens associated with hostConn.
 func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
 	m.mu.Lock()
+	if hostConn != nil {
+		delete(m.connectedHosts, hostConn)
+		for tok, pending := range m.uploadTokens {
+			if pending.HostConn == hostConn {
+				delete(m.uploadTokens, tok)
+			}
+		}
+	}
 	cur, ok := m.onlineRooms[roomID]
 	if !ok || cur.HostConn != hostConn {
 		m.mu.Unlock()

@@ -155,6 +155,7 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.rooms.TrackHostConn(conn)
 	defer s.rooms.DeactivateRoom(roomID, conn)
 
 	if s.store.Has(bundleSHA) {
@@ -223,7 +224,10 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.rooms.ActivateRoom(pending.RoomID, pending.HostID, pending.BundleSHA256, pending.HostConn)
+	if err := s.rooms.ActivateUploadedRoom(pending); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	s.log.Printf("room %q online (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
 
 	if pending.HostConn != nil {
