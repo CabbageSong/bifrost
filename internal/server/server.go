@@ -1,0 +1,422 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/p2p-web/p2p-web/internal/auth"
+	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/protocol"
+	"github.com/p2p-web/p2p-web/internal/room"
+	"github.com/p2p-web/p2p-web/internal/ws"
+)
+
+const (
+	PathHealth       = "/_p2p/health"
+	PathHostRegister = "/_p2p/host/register"
+	PathHostBundle   = "/_p2p/host/bundle"
+	PathClientSignal = "/_p2p/signal"
+)
+
+// Config configures the public signaling and static hosting server.
+type Config struct {
+	BaseDomain     string
+	ICEServers     []protocol.ICEServer
+	MaxAuthSkew    time.Duration
+	UploadTokenTTL time.Duration
+	Logger         *log.Logger
+}
+
+// Server handles wildcard-subdomain static hosting, host registration, and WebRTC signaling relay.
+type Server struct {
+	cfg   Config
+	rooms *room.Manager
+	store *bundle.Store
+	log   *log.Logger
+}
+
+// New creates a configured Server instance.
+func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
+	cfg.BaseDomain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.BaseDomain), "."))
+	if cfg.MaxAuthSkew <= 0 {
+		cfg.MaxAuthSkew = auth.DefaultMaxClockSkew
+	}
+	if cfg.UploadTokenTTL <= 0 {
+		cfg.UploadTokenTTL = 5 * time.Minute
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.New(os.Stdout, "[server] ", log.LstdFlags)
+	}
+	return &Server{
+		cfg:   cfg,
+		rooms: rooms,
+		store: store,
+		log:   logger,
+	}
+}
+
+// ServeHTTP dispatches system endpoints, client signaling, and subdomain static/SPA files.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case PathHealth:
+		s.handleHealth(w, r)
+		return
+	case PathHostRegister:
+		s.handleHostRegister(w, r)
+		return
+	case PathHostBundle:
+		s.handleHostBundleUpload(w, r)
+		return
+	}
+
+	roomID, ok := extractRoomID(r.Host, s.cfg.BaseDomain)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	if r.URL.Path == PathClientSignal {
+		s.handleClientSignal(w, r, roomID)
+		return
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/_p2p/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.handleStatic(w, r, roomID)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	var msg protocol.Message
+	if err := conn.ReadJSON(&msg); err != nil {
+		return
+	}
+	if msg.Type != protocol.TypeRegister {
+		_ = sendWSError(conn, protocol.ErrCodeInvalidMessage, "expected register message")
+		return
+	}
+
+	hostID := strings.ToLower(strings.TrimSpace(msg.HostID))
+	bundleSHA := strings.ToLower(strings.TrimSpace(msg.BundleSHA256))
+	if !bundle.IsValidSHA256(bundleSHA) {
+		_ = sendWSError(conn, protocol.ErrCodeInvalidMessage, "invalid bundle_sha256")
+		return
+	}
+
+	roomID, err := s.rooms.LookupRoomByHostID(hostID)
+	if err != nil {
+		_ = sendWSError(conn, protocol.ErrCodeHostNotBound, "host_id is not bound to any room")
+		return
+	}
+
+	if err := auth.VerifyRegistration(hostID, bundleSHA, msg.Timestamp, msg.Signature, time.Now(), s.cfg.MaxAuthSkew); err != nil {
+		code := protocol.ErrCodeInvalidSignature
+		if errors.Is(err, auth.ErrTimestampExpired) {
+			code = protocol.ErrCodeTimestampExpired
+		}
+		_ = sendWSError(conn, code, err.Error())
+		return
+	}
+
+	defer s.rooms.DeactivateRoom(roomID, conn)
+
+	if s.store.Has(bundleSHA) {
+		s.rooms.ActivateRoom(roomID, hostID, bundleSHA, conn)
+		s.log.Printf("room %q online (cache hit, sha256=%s)", roomID, bundleSHA[:12])
+		if err := conn.WriteJSON(protocol.Message{
+			Type:         protocol.TypeRegistered,
+			RoomID:       roomID,
+			BundleSHA256: bundleSHA,
+		}); err != nil {
+			return
+		}
+	} else {
+		token := s.rooms.IssueUploadToken(roomID, hostID, bundleSHA, conn, s.cfg.UploadTokenTTL)
+		s.log.Printf("room %q cache miss (sha256=%s), requesting upload", roomID, bundleSHA[:12])
+		if err := conn.WriteJSON(protocol.Message{
+			Type:        protocol.TypeUploadRequired,
+			UploadToken: token,
+			UploadURL:   PathHostBundle,
+		}); err != nil {
+			return
+		}
+	}
+
+	// Relay signaling messages from Host to targeted Client.
+	for {
+		var in protocol.Message
+		if err := conn.ReadJSON(&in); err != nil {
+			s.log.Printf("room %q host disconnected: %v", roomID, err)
+			return
+		}
+		switch in.Type {
+		case protocol.TypeAnswer, protocol.TypeICECandidate:
+			if in.ClientID == "" {
+				continue
+			}
+			clientConn, ok := s.rooms.GetClientConn(roomID, in.ClientID)
+			if !ok {
+				continue
+			}
+			_ = clientConn.WriteJSON(in)
+		}
+	}
+}
+
+func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	token := strings.TrimSpace(r.Header.Get("X-Upload-Token"))
+	if token == "" {
+		http.Error(w, "missing X-Upload-Token", http.StatusUnauthorized)
+		return
+	}
+
+	pending, err := s.rooms.ConsumeUploadToken(token)
+	if err != nil {
+		http.Error(w, "invalid or expired upload token", http.StatusUnauthorized)
+		return
+	}
+
+	if err := s.store.Put(pending.BundleSHA256, r.Body); err != nil {
+		s.log.Printf("room %q bundle upload failed: %v", pending.RoomID, err)
+		if pending.HostConn != nil {
+			_ = sendWSError(pending.HostConn, protocol.ErrCodeUploadFailed, err.Error())
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.rooms.ActivateRoom(pending.RoomID, pending.HostID, pending.BundleSHA256, pending.HostConn)
+	s.log.Printf("room %q online (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
+
+	if pending.HostConn != nil {
+		_ = pending.HostConn.WriteJSON(protocol.Message{
+			Type:         protocol.TypeRegistered,
+			RoomID:       pending.RoomID,
+			BundleSHA256: pending.BundleSHA256,
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":        "registered",
+		"room_id":       pending.RoomID,
+		"bundle_sha256": pending.BundleSHA256,
+	})
+}
+
+func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, roomID string) {
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	clientID, hostConn, err := s.rooms.RegisterClient(roomID, conn)
+	if err != nil {
+		code := protocol.ErrCodeRoomOffline
+		if errors.Is(err, room.ErrRoomNotFound) {
+			code = protocol.ErrCodeRoomNotFound
+		}
+		_ = sendWSError(conn, code, err.Error())
+		return
+	}
+
+	defer func() {
+		if hc := s.rooms.RemoveClient(roomID, clientID); hc != nil {
+			_ = hc.WriteJSON(protocol.Message{
+				Type:     protocol.TypeClientDisconnected,
+				ClientID: clientID,
+			})
+		}
+	}()
+
+	if err := conn.WriteJSON(protocol.Message{
+		Type:       protocol.TypeReady,
+		ClientID:   clientID,
+		RoomID:     roomID,
+		ICEServers: s.cfg.ICEServers,
+	}); err != nil {
+		return
+	}
+
+	for {
+		var in protocol.Message
+		if err := conn.ReadJSON(&in); err != nil {
+			return
+		}
+		switch in.Type {
+		case protocol.TypeOffer, protocol.TypeICECandidate:
+			in.ClientID = clientID
+			if err := hostConn.WriteJSON(in); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	sha, err := s.rooms.GetBundleSHA(roomID)
+	if err != nil {
+		if errors.Is(err, room.ErrRoomNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "room is offline", http.StatusServiceUnavailable)
+		return
+	}
+
+	bundleDir, err := s.store.Dir(sha)
+	if err != nil {
+		http.Error(w, "bundle unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	cleanURLPath := path.Clean("/" + r.URL.Path)
+	rel := strings.TrimPrefix(cleanURLPath, "/")
+
+	// Serve index.html directly for root path.
+	if rel == "" {
+		serveIndexHTML(w, r, bundleDir)
+		return
+	}
+
+	targetPath := filepath.Join(bundleDir, filepath.FromSlash(rel))
+	if !isSubPath(bundleDir, targetPath) {
+		http.NotFound(w, r)
+		return
+	}
+
+	st, err := os.Stat(targetPath)
+	if err == nil && !st.IsDir() {
+		if rel == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		http.ServeFile(w, r, targetPath)
+		return
+	}
+
+	// If it's a directory containing index.html, serve that directory's index.html.
+	if err == nil && st.IsDir() {
+		dirIdx := filepath.Join(targetPath, "index.html")
+		if idxStat, idxErr := os.Stat(dirIdx); idxErr == nil && !idxStat.IsDir() {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, dirIdx)
+			return
+		}
+	}
+
+	// Static asset extensions must return 404 instead of SPA fallback.
+	if hasStaticAssetExtension(cleanURLPath) {
+		http.NotFound(w, r)
+		return
+	}
+
+	// SPA fallback to index.html without modifying HTML content.
+	serveIndexHTML(w, r, bundleDir)
+}
+
+func serveIndexHTML(w http.ResponseWriter, r *http.Request, bundleDir string) {
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeFile(w, r, filepath.Join(bundleDir, "index.html"))
+}
+
+func isSubPath(baseDir, targetPath string) bool {
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func extractRoomID(hostHeader, baseDomain string) (string, bool) {
+	host := strings.ToLower(strings.TrimSpace(hostHeader))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	suffix := "." + baseDomain
+	if !strings.HasSuffix(host, suffix) {
+		return "", false
+	}
+	sub := strings.TrimSuffix(host, suffix)
+	if sub == "" || strings.Contains(sub, ".") {
+		return "", false
+	}
+	return sub, true
+}
+
+var staticAssetExts = map[string]struct{}{
+	".js":    {},
+	".mjs":   {},
+	".css":   {},
+	".png":   {},
+	".jpg":   {},
+	".jpeg":  {},
+	".gif":   {},
+	".webp":  {},
+	".svg":   {},
+	".ico":   {},
+	".wasm":  {},
+	".json":  {},
+	".map":   {},
+	".woff":  {},
+	".woff2": {},
+	".ttf":   {},
+	".eot":   {},
+	".txt":   {},
+	".xml":   {},
+	".mp4":   {},
+	".webm":  {},
+	".mp3":   {},
+	".pdf":   {},
+}
+
+func hasStaticAssetExtension(cleanPath string) bool {
+	ext := strings.ToLower(path.Ext(cleanPath))
+	if ext == "" {
+		return false
+	}
+	_, ok := staticAssetExts[ext]
+	return ok
+}
+
+func sendWSError(conn *ws.Conn, code, msg string) error {
+	return conn.WriteJSON(protocol.Message{
+		Type:    protocol.TypeError,
+		Code:    code,
+		Message: msg,
+	})
+}

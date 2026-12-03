@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>p2p-web Phase 1 Demo</title>
+</head>
+<body>
+  <h1>p2p-web 静态托管与信令测试页</h1>
+  <p id="status">正在连接信令服务器...</p>
+  <script>
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/_p2p/signal`);
+    const statusEl = document.getElementById('status');
+
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'ready') {
+        statusEl.textContent = `信令已就绪：room=${msg.room_id}, client_id=${msg.client_id}`;
+      } else if (msg.type === 'error') {
+        statusEl.textContent = `错误 [${msg.code}]: ${msg.message}`;
+      }
+    };
+    ws.onerror = () => {
+      statusEl.textContent = '信令连接失败';
+    };
+  </script>
+</body>
+</html>

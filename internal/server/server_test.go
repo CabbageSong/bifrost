@@ -1,0 +1,244 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/p2p-web/p2p-web/internal/auth"
+	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/protocol"
+	"github.com/p2p-web/p2p-web/internal/room"
+	"github.com/p2p-web/p2p-web/internal/ws"
+)
+
+func TestPhase1EndToEnd(t *testing.T) {
+	// 1. Prepare Host key and static web directory.
+	hostKey, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	webDir := t.TempDir()
+	indexHTML := "<!doctype html><html><body>P2P Demo</body></html>"
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webDir, "app.js"), []byte("window.ok=true;"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	zipBytes, bundleSHA, err := bundle.PackDir(webDir)
+	if err != nil {
+		t.Fatalf("PackDir failed: %v", err)
+	}
+
+	// 2. Start Server.
+	rooms, err := room.NewManager(map[string]string{"demo": hostID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := bundle.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{
+		BaseDomain: "example.com",
+		ICEServers: []protocol.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302"}}},
+		Logger:     log.New(io.Discard, "", 0),
+	}, rooms, store)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// 3. Before host registers, room should return 503.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	req.Host = "demo.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when room offline, got %d", resp.StatusCode)
+	}
+
+	// 4. Host connects and registers (first time -> cache miss -> UPLOAD_REQUIRED).
+	hostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatalf("host dial failed: %v", err)
+	}
+	defer hostConn.Close()
+
+	now := time.Now().Unix()
+	sig, err := auth.SignRegistration(hostKey, bundleSHA, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now,
+		Signature:    sig,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var reply protocol.Message
+	if err := hostConn.ReadJSON(&reply); err != nil {
+		t.Fatalf("read upload_required failed: %v", err)
+	}
+	if reply.Type != protocol.TypeUploadRequired || reply.UploadToken == "" {
+		t.Fatalf("expected upload_required, got %+v", reply)
+	}
+
+	// 5. Host uploads zip bundle using one-time upload token.
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+reply.UploadURL, bytes.NewReader(zipBytes))
+	upReq.Header.Set("X-Upload-Token", reply.UploadToken)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatalf("bundle upload request failed: %v", err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on upload, got %d", upResp.StatusCode)
+	}
+
+	var regMsg protocol.Message
+	if err := hostConn.ReadJSON(&regMsg); err != nil {
+		t.Fatalf("read registered failed: %v", err)
+	}
+	if regMsg.Type != protocol.TypeRegistered || regMsg.RoomID != "demo" {
+		t.Fatalf("expected registered for demo, got %+v", regMsg)
+	}
+
+	// 6. Verify static serving, SPA fallback, and 404 for missing static asset.
+	assertGET := func(path string, wantStatus int, wantBody string) {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		r.Host = "demo.example.com"
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != wantStatus {
+			t.Fatalf("GET %s status=%d, want %d (body=%q)", path, res.StatusCode, wantStatus, string(body))
+		}
+		if wantBody != "" && string(body) != wantBody {
+			t.Fatalf("GET %s body=%q, want %q", path, string(body), wantBody)
+		}
+	}
+
+	assertGET("/", http.StatusOK, indexHTML)
+	assertGET("/app.js", http.StatusOK, "window.ok=true;")
+	assertGET("/settings/profile", http.StatusOK, indexHTML) // SPA fallback
+	assertGET("/missing.js", http.StatusNotFound, "")        // Static asset 404
+
+	// 7. Verify Client <-> Server <-> Host signaling relay.
+	clientHeaders := http.Header{"Host": []string{"demo.example.com"}}
+	clientConn, err := ws.Dial(context.Background(), wsBase+PathClientSignal, clientHeaders)
+	if err != nil {
+		t.Fatalf("client signal dial failed: %v", err)
+	}
+	defer clientConn.Close()
+
+	var readyMsg protocol.Message
+	if err := clientConn.ReadJSON(&readyMsg); err != nil {
+		t.Fatalf("read ready failed: %v", err)
+	}
+	if readyMsg.Type != protocol.TypeReady || readyMsg.ClientID == "" {
+		t.Fatalf("unexpected ready message: %+v", readyMsg)
+	}
+
+	// Client sends OFFER -> Host receives OFFER with client_id.
+	if err := clientConn.WriteJSON(protocol.Message{
+		Type: protocol.TypeOffer,
+		SDP:  "v=0-offer",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hostGot protocol.Message
+	if err := hostConn.ReadJSON(&hostGot); err != nil {
+		t.Fatalf("host read offer failed: %v", err)
+	}
+	if hostGot.Type != protocol.TypeOffer || hostGot.ClientID != readyMsg.ClientID || hostGot.SDP != "v=0-offer" {
+		t.Fatalf("host got unexpected offer: %+v", hostGot)
+	}
+
+	// Host replies ANSWER + ICE candidate -> Client receives them.
+	if err := hostConn.WriteJSON(protocol.Message{
+		Type:     protocol.TypeAnswer,
+		ClientID: hostGot.ClientID,
+		SDP:      "v=0-answer",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostConn.WriteJSON(protocol.Message{
+		Type:      protocol.TypeICECandidate,
+		ClientID:  hostGot.ClientID,
+		Candidate: json.RawMessage(`{"candidate":"candidate:1"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var clientGotAnswer protocol.Message
+	if err := clientConn.ReadJSON(&clientGotAnswer); err != nil {
+		t.Fatal(err)
+	}
+	if clientGotAnswer.Type != protocol.TypeAnswer || clientGotAnswer.SDP != "v=0-answer" {
+		t.Fatalf("client got unexpected answer: %+v", clientGotAnswer)
+	}
+
+	var clientGotICE protocol.Message
+	if err := clientConn.ReadJSON(&clientGotICE); err != nil {
+		t.Fatal(err)
+	}
+	if clientGotICE.Type != protocol.TypeICECandidate {
+		t.Fatalf("client got unexpected ice: %+v", clientGotICE)
+	}
+
+	// 8. Re-register with same SHA-256 -> must hit cache directly without UPLOAD_REQUIRED.
+	hostConn2, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostConn2.Close()
+
+	now2 := time.Now().Unix()
+	sig2, err := auth.SignRegistration(hostKey, bundleSHA, now2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostConn2.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: bundleSHA,
+		Timestamp:    now2,
+		Signature:    sig2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hitMsg protocol.Message
+	if err := hostConn2.ReadJSON(&hitMsg); err != nil {
+		t.Fatal(err)
+	}
+	if hitMsg.Type != protocol.TypeRegistered || hitMsg.RoomID != "demo" {
+		t.Fatalf("expected immediate registered on cache hit, got %+v", hitMsg)
+	}
+}
