@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/p2p-web/p2p-web/internal/auth"
@@ -23,23 +27,41 @@ import (
 
 const (
 	PathHealth       = "/_p2p/health"
+	PathMetrics      = "/_p2p/metrics"
 	PathHostRegister = "/_p2p/host/register"
 	PathHostBundle   = "/_p2p/host/bundle"
 	PathClientSignal = "/_p2p/signal"
+
+	DefaultSignalRatePerSec = 20.0
+	DefaultSignalBurst      = 60
 )
 
 // Config configures the public signaling and static hosting server.
 type Config struct {
-	BaseDomain     string
-	ICEServers     []protocol.ICEServer
-	MaxAuthSkew    time.Duration
-	AuthTimeout    time.Duration
-	UploadTokenTTL time.Duration
-	UploadTimeout  time.Duration
-	PingInterval   time.Duration
-	PongTimeout    time.Duration
-	WriteTimeout   time.Duration
-	Logger         *log.Logger
+	BaseDomain        string
+	ICEServers        []protocol.ICEServer
+	MaxAuthSkew       time.Duration
+	AuthTimeout       time.Duration
+	UploadTokenTTL    time.Duration
+	UploadTimeout     time.Duration
+	PingInterval      time.Duration
+	PongTimeout       time.Duration
+	WriteTimeout      time.Duration
+	SignalRatePerSec  float64
+	SignalBurst       int
+	DisableRateLimit  bool
+	TrustProxyHeaders bool
+	CacheMaxBytes     int64
+	MetricsToken      string
+	Logger            *log.Logger
+}
+
+type serverMetrics struct {
+	staticRequestsTotal    atomic.Uint64
+	hostRegistrationsTotal atomic.Uint64
+	bundleUploadsTotal     atomic.Uint64
+	clientSignalsTotal     atomic.Uint64
+	rateLimitedTotal       atomic.Uint64
 }
 
 // Server handles wildcard-subdomain static hosting, host registration, and WebRTC signaling relay.
@@ -48,6 +70,9 @@ type Server struct {
 	rooms   *room.Manager
 	store   *bundle.Store
 	replays *auth.ReplayCache
+	limiter *IPRateLimiter
+	pruneMu sync.Mutex
+	metrics serverMetrics
 	log     *log.Logger
 }
 
@@ -75,6 +100,18 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = 5 * time.Second
 	}
+	var limiter *IPRateLimiter
+	if !cfg.DisableRateLimit {
+		rate := cfg.SignalRatePerSec
+		if rate <= 0 {
+			rate = DefaultSignalRatePerSec
+		}
+		burst := cfg.SignalBurst
+		if burst <= 0 {
+			burst = DefaultSignalBurst
+		}
+		limiter = NewIPRateLimiter(rate, burst)
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.New(os.Stdout, "[server] ", log.LstdFlags)
@@ -84,8 +121,17 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 		rooms:   rooms,
 		store:   store,
 		replays: auth.NewReplayCache(0),
+		limiter: limiter,
 		log:     logger,
 	}
+}
+
+// Close gracefully closes all hijacked Host and Client WebSocket sessions.
+func (s *Server) Close() error {
+	if s.rooms != nil {
+		s.rooms.CloseAll()
+	}
+	return nil
 }
 
 // ServeHTTP dispatches system endpoints, client signaling, and subdomain static/SPA files.
@@ -96,10 +142,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathHealth:
 		s.handleHealth(w, r)
 		return
+	case PathMetrics:
+		s.handleMetrics(w, r)
+		return
 	case PathHostRegister:
+		if !s.allowRate(w, r) {
+			return
+		}
 		s.handleHostRegister(w, r)
 		return
 	case PathHostBundle:
+		if !s.allowRate(w, r) {
+			return
+		}
 		s.handleHostBundleUpload(w, r)
 		return
 	}
@@ -111,6 +166,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cleanPath == PathClientSignal {
+		if !s.allowRate(w, r) {
+			return
+		}
 		s.handleClientSignal(w, r, roomID)
 		return
 	}
@@ -123,6 +181,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handleStatic(w, r, roomID, cleanPath)
 }
 
+func (s *Server) allowRate(w http.ResponseWriter, r *http.Request) bool {
+	if s.limiter == nil {
+		return true
+	}
+	ip := extractClientIP(r, s.cfg.TrustProxyHeaders)
+	if !s.limiter.Allow(ip, time.Now()) {
+		s.metrics.rateLimitedTotal.Add(1)
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -131,6 +202,61 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.MetricsToken != "" {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if !strings.HasPrefix(authHdr, prefix) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="p2p-web-metrics"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		gotHash := sha256.Sum256([]byte(strings.TrimSpace(authHdr[len(prefix):])))
+		wantHash := sha256.Sum256([]byte(s.cfg.MetricsToken))
+		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="p2p-web-metrics"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	var boundRooms, onlineRooms, sigClients int
+	if s.rooms != nil {
+		boundRooms, onlineRooms, sigClients = s.rooms.Stats()
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, "# HELP p2pweb_bound_rooms Total configured room bindings.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_bound_rooms gauge\n")
+	fmt.Fprintf(w, "p2pweb_bound_rooms %d\n", boundRooms)
+	fmt.Fprintf(w, "# HELP p2pweb_online_rooms Currently registered and online rooms.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_online_rooms gauge\n")
+	fmt.Fprintf(w, "p2pweb_online_rooms %d\n", onlineRooms)
+	fmt.Fprintf(w, "# HELP p2pweb_signaling_clients Active browser signaling WebSocket connections.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_signaling_clients gauge\n")
+	fmt.Fprintf(w, "p2pweb_signaling_clients %d\n", sigClients)
+	fmt.Fprintf(w, "# HELP p2pweb_http_static_requests_total Total static/SPA HTTP requests served.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_http_static_requests_total counter\n")
+	fmt.Fprintf(w, "p2pweb_http_static_requests_total %d\n", s.metrics.staticRequestsTotal.Load())
+	fmt.Fprintf(w, "# HELP p2pweb_host_registrations_total Total authenticated Host registrations.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_host_registrations_total counter\n")
+	fmt.Fprintf(w, "p2pweb_host_registrations_total %d\n", s.metrics.hostRegistrationsTotal.Load())
+	fmt.Fprintf(w, "# HELP p2pweb_bundle_uploads_total Total validated static bundle uploads.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_bundle_uploads_total counter\n")
+	fmt.Fprintf(w, "p2pweb_bundle_uploads_total %d\n", s.metrics.bundleUploadsTotal.Load())
+	fmt.Fprintf(w, "# HELP p2pweb_client_signals_total Total accepted Client signaling sessions.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_client_signals_total counter\n")
+	fmt.Fprintf(w, "p2pweb_client_signals_total %d\n", s.metrics.clientSignalsTotal.Load())
+	fmt.Fprintf(w, "# HELP p2pweb_rate_limited_total Total signaling/upload requests rejected by IP rate limiter.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_rate_limited_total counter\n")
+	fmt.Fprintf(w, "p2pweb_rate_limited_total %d\n", s.metrics.rateLimitedTotal.Load())
 }
 
 func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
@@ -195,10 +321,12 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 	stopKeepalive := s.startKeepalive(conn)
 	defer stopKeepalive()
 
-	s.rooms.ClaimRoom(roomID, conn)
+	s.metrics.hostRegistrationsTotal.Add(1)
+	s.rooms.ClaimRoomWithBundle(roomID, bundleSHA, conn)
 	defer s.rooms.DeactivateRoom(roomID, conn)
 
 	if s.store.Has(bundleSHA) {
+		s.store.Touch(bundleSHA)
 		s.rooms.ActivateRoom(roomID, hostID, bundleSHA, conn)
 		s.log.Printf("room %q online (cache hit, sha256=%s)", roomID, bundleSHA[:12])
 		if err := conn.WriteJSON(protocol.Message{
@@ -278,10 +406,12 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.metrics.bundleUploadsTotal.Add(1)
 	if err := s.rooms.ActivateUploadedRoom(pending); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	s.maybePruneBundleCache()
 	s.log.Printf("room %q online (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
 
 	if pending.HostConn != nil {
@@ -327,6 +457,7 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 		_ = sendWSError(conn, code, err.Error())
 		return
 	}
+	s.metrics.clientSignalsTotal.Add(1)
 	clientID := sess.ID
 
 	defer func() {
@@ -397,6 +528,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.metrics.staticRequestsTotal.Add(1)
 
 	sha, err := s.rooms.GetBundleSHA(roomID)
 	if err != nil {
@@ -571,6 +703,22 @@ func sendWSError(conn *ws.Conn, code, msg string) error {
 		Code:    code,
 		Message: msg,
 	})
+}
+
+func (s *Server) maybePruneBundleCache() {
+	if s.cfg.CacheMaxBytes <= 0 || s.store == nil || s.rooms == nil {
+		return
+	}
+	if !s.pruneMu.TryLock() {
+		return
+	}
+	go func() {
+		defer s.pruneMu.Unlock()
+		keep := s.rooms.ActiveBundleSHAs()
+		if removed, freed, err := s.store.Prune(s.cfg.CacheMaxBytes, keep); err == nil && removed > 0 {
+			s.log.Printf("bundle cache LRU GC removed %d bundle(s), freed %d bytes", removed, freed)
+		}
+	}()
 }
 
 func (s *Server) startKeepalive(conn *ws.Conn) func() {

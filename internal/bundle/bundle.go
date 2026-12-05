@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -146,15 +147,24 @@ func PackDir(dir string) ([]byte, string, error) {
 // Store is a content-addressable filesystem cache keyed by bundle SHA-256.
 type Store struct {
 	baseDir              string
+	pruneMu              sync.Mutex
 	MaxCompressedBytes   int64
 	MaxUncompressedBytes int64
 	MaxFiles             int
 }
 
-// NewStore creates a bundle cache rooted at baseDir.
+// NewStore creates a bundle cache rooted at baseDir and cleans leftover crash temp entries.
 func NewStore(baseDir string) (*Store, error) {
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
+	}
+	if entries, err := os.ReadDir(baseDir); err == nil {
+		for _, de := range entries {
+			name := de.Name()
+			if strings.HasPrefix(name, ".trash-") || strings.HasPrefix(name, ".extract-") || strings.HasPrefix(name, ".upload-") {
+				_ = os.RemoveAll(filepath.Join(baseDir, name))
+			}
+		}
 	}
 	return &Store{
 		baseDir:              baseDir,
@@ -174,12 +184,113 @@ func (s *Store) Has(sha256Hex string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// Dir returns the extracted directory path for a cached bundle.
+// Dir returns the extracted directory path for a cached bundle and refreshes its LRU timestamp.
 func (s *Store) Dir(sha256Hex string) (string, error) {
 	if !s.Has(sha256Hex) {
 		return "", ErrBundleNotFound
 	}
-	return filepath.Join(s.baseDir, sha256Hex), nil
+	dir := filepath.Join(s.baseDir, sha256Hex)
+	now := time.Now()
+	_ = os.Chtimes(dir, now, now)
+	return dir, nil
+}
+
+// Touch updates the last-used timestamp on a cached bundle directory for LRU eviction ordering.
+func (s *Store) Touch(sha256Hex string) {
+	if !IsValidSHA256(sha256Hex) {
+		return
+	}
+	now := time.Now()
+	_ = os.Chtimes(filepath.Join(s.baseDir, sha256Hex), now, now)
+}
+
+type cachedEntry struct {
+	sha     string
+	dirPath string
+	modTime time.Time
+	bytes   int64
+}
+
+// Prune evicts least-recently-used cached bundles until total disk usage is <= maxTotalBytes.
+// Any SHA-256 present in keepSHAs (e.g. currently online or pending rooms) is strictly preserved.
+func (s *Store) Prune(maxTotalBytes int64, keepSHAs map[string]struct{}) (removed int, freedBytes int64, err error) {
+	if maxTotalBytes <= 0 {
+		return 0, 0, nil
+	}
+
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	dirEntries, err := os.ReadDir(s.baseDir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read cache base dir: %w", err)
+	}
+
+	var entries []cachedEntry
+	var totalBytes int64
+
+	for _, de := range dirEntries {
+		name := de.Name()
+		if !de.IsDir() || !IsValidSHA256(name) {
+			continue
+		}
+		dirPath := filepath.Join(s.baseDir, name)
+		info, statErr := de.Info()
+		if statErr != nil {
+			continue
+		}
+		sz := computeDirBytes(dirPath)
+		totalBytes += sz
+		entries = append(entries, cachedEntry{
+			sha:     name,
+			dirPath: dirPath,
+			modTime: info.ModTime(),
+			bytes:   sz,
+		})
+	}
+
+	if totalBytes <= maxTotalBytes {
+		return 0, 0, nil
+	}
+
+	// Oldest ModTime first (LRU eviction).
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].modTime.Before(entries[j].modTime)
+	})
+
+	for _, e := range entries {
+		if totalBytes <= maxTotalBytes {
+			break
+		}
+		if _, pinned := keepSHAs[e.sha]; pinned {
+			continue
+		}
+		// Atomically rename before removal so concurrent Store.Has(sha) never sees a half-deleted directory!
+		trashDir := filepath.Join(s.baseDir, fmt.Sprintf(".trash-%s-%d", e.sha[:12], time.Now().UnixNano()))
+		if renameErr := os.Rename(e.dirPath, trashDir); renameErr != nil {
+			continue
+		}
+		_ = os.RemoveAll(trashDir)
+		totalBytes -= e.bytes
+		freedBytes += e.bytes
+		removed++
+	}
+
+	return removed, freedBytes, nil
+}
+
+func computeDirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // Put validates a zip stream against expectedSHA256, checks archive safety limits,
@@ -201,6 +312,7 @@ func (s *Store) Put(expectedSHA256 string, r io.Reader) error {
 		if actualSHA != expectedSHA256 {
 			return fmt.Errorf("%w: expected %s, got %s", ErrSHA256Mismatch, expectedSHA256, actualSHA)
 		}
+		s.Touch(expectedSHA256)
 		return nil
 	}
 

@@ -82,6 +82,7 @@ Server 从 HTTP 请求的 `Host` 头解析子域名 `room_id`（基于配置的 
   * `WSS /_p2p/host/register`：Host 注册与信令长连接通道。
   * `POST /_p2p/host/bundle`：Host 上传静态前端压缩包通道。
   * `GET /_p2p/health`：服务端健康检查接口。
+  * `GET /_p2p/metrics`：Prometheus 格式运维监控指标接口（支持 `-metrics-token` 鉴权）。
 * **静态托管与 SPA 回退**：
   * 除 `/_p2p/*` 外，所有 GET/HEAD 请求均直接映射到 `/bundles/{active_sha256}/`，绝不修改 HTML 内容。
   * 当请求路径未命中静态文件时：若路径末尾带有静态资源后缀（如 `.js`, `.css`, `.png`, `.jpg`, `.svg`, `.ico`, `.wasm`, `.json`, `.map`, `.woff2` 等），返回 `404 Not Found`；否则回退返回 `index.html`（HTTP `200`）。
@@ -101,9 +102,10 @@ Server 从 HTTP 请求的 `Host` 头解析子域名 `room_id`（基于配置的 
    * 浏览器端大文件下载直接采用 **File System Access API**（`window.showSaveFilePicker` + `FileSystemWritableFileStream`），收到每个 16KB 分片立即异步落盘并释放内存引用，彻底杜绝浏览器 OOM。
    * **不提供降级方案**：若当前浏览器不支持 `window.showSaveFilePicker`，SDK 直接抛出 `ERR_UNSUPPORTED_BROWSER` 错误，提示用户使用 Chromium 内核浏览器（如 Chrome / Edge）。
 
-## 5. 安全边界与后续扩展
+## 5. 安全边界与运维加固
 
-* **已纳入设计**：P-256 非对称身份验证、时间戳防重放、SHA-256 内容完整性校验、Zip Slip / Zip 炸弹防护、通配符子域名 Origin 隔离。
-* **后续独立演进（不在本阶段范围）**：
-  * Server 侧基于 IP 的信令限流与连接配额保护。
-  * 独立项目的 Host 自动化注册、证书与生命周期管理。
+* **核心安全设计**：P-256 非对称身份验证、时间戳与窗口内签名去重防重放、SHA-256 内容完整性校验、Zip Slip / Zip 炸弹防护、通配符子域名 Origin 隔离。
+* **阶段四运维加固**：
+  * Server 侧基于 IP 的令牌桶信令与上传限流（`429 Too Many Requests`）。
+  * 基于 SHA-256 内容寻址缓存的 LRU 自动淘汰（保护在线与待激活房间包）。
+  * Prometheus 指标暴露（`/_p2p/metrics`）与 [生产部署指引](deployment.md)。

@@ -20,13 +20,18 @@ import (
 
 func main() {
 	var (
-		listenAddr = flag.String("listen", ":8080", "HTTP/HTTPS listen address")
-		baseDomain = flag.String("base-domain", "example.com", "base wildcard domain (without leading dot)")
-		roomsFile  = flag.String("rooms", "./rooms.json", "path to JSON file mapping room_id -> host_id")
-		cacheDir   = flag.String("cache-dir", "./data/bundles", "directory for SHA-256 static bundle cache")
-		stunList   = flag.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs")
-		tlsCert    = flag.String("tls-cert", "", "optional TLS certificate PEM path (wildcard cert)")
-		tlsKey     = flag.String("tls-key", "", "optional TLS private key PEM path")
+		listenAddr   = flag.String("listen", ":8080", "HTTP/HTTPS listen address")
+		baseDomain   = flag.String("base-domain", "example.com", "base wildcard domain (without leading dot)")
+		roomsFile    = flag.String("rooms", "./rooms.json", "path to JSON file mapping room_id -> host_id")
+		cacheDir     = flag.String("cache-dir", "./data/bundles", "directory for SHA-256 static bundle cache")
+		cacheMaxMB   = flag.Int64("cache-max-mb", 2048, "max bundle cache disk usage in MiB before LRU GC (0 to disable)")
+		rateLimit    = flag.Float64("rate-limit", 20, "per-IP signaling/upload rate limit in requests/sec (<=0 to disable)")
+		rateBurst    = flag.Int("rate-burst", 60, "per-IP signaling/upload burst size")
+		trustProxy   = flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP headers from reverse proxy")
+		metricsToken = flag.String("metrics-token", "", "optional Bearer token required for GET /_p2p/metrics")
+		stunList     = flag.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs")
+		tlsCert      = flag.String("tls-cert", "", "optional TLS certificate PEM path (wildcard cert)")
+		tlsKey       = flag.String("tls-key", "", "optional TLS private key PEM path")
 	)
 	flag.Parse()
 
@@ -53,10 +58,21 @@ func main() {
 		}
 	}
 
+	var cacheMaxBytes int64
+	if *cacheMaxMB > 0 {
+		cacheMaxBytes = *cacheMaxMB << 20
+	}
+
 	handler := server.New(server.Config{
-		BaseDomain: *baseDomain,
-		ICEServers: iceServers,
-		Logger:     logger,
+		BaseDomain:        *baseDomain,
+		ICEServers:        iceServers,
+		SignalRatePerSec:  *rateLimit,
+		SignalBurst:       *rateBurst,
+		DisableRateLimit:  *rateLimit <= 0,
+		TrustProxyHeaders: *trustProxy,
+		CacheMaxBytes:     cacheMaxBytes,
+		MetricsToken:      *metricsToken,
+		Logger:            logger,
 	}, rooms, store)
 
 	httpSrv := &http.Server{
@@ -71,6 +87,7 @@ func main() {
 	go func() {
 		<-sigCh
 		logger.Println("shutting down server...")
+		_ = handler.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)

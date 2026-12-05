@@ -19,6 +19,7 @@ import (
 
 	"github.com/p2p-web/p2p-web/internal/auth"
 	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/filesvc"
 	"github.com/p2p-web/p2p-web/internal/p2p"
 	"github.com/p2p-web/p2p-web/internal/protocol"
 	"github.com/p2p-web/p2p-web/internal/rpc"
@@ -46,7 +47,7 @@ func main() {
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage:\n")
 	fmt.Fprintf(os.Stderr, "  host keygen -out ./host.key\n")
-	fmt.Fprintf(os.Stderr, "  host run -key ./host.key -server http://127.0.0.1:8080 -web-dir ./examples/hello-web\n")
+	fmt.Fprintf(os.Stderr, "  host run -key ./host.key -server http://127.0.0.1:8080 -web-dir ./examples/file-browser -share-dir ./shared -password secret\n")
 }
 
 func runKeygen(args []string) {
@@ -87,6 +88,7 @@ func runHost(args []string) {
 	keyPath := fs.String("key", "./host.key", "path to P-256 private key PEM")
 	serverURL := fs.String("server", "http://127.0.0.1:8080", "base URL of signaling server (http:// or https://)")
 	webDir := fs.String("web-dir", "./examples/hello-web", "directory containing static frontend files (must include index.html)")
+	shareDir := fs.String("share-dir", "", "optional directory exposed read-only via fs.list / fs.preview / fs.download")
 	stunList := fs.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs (TURN is forbidden)")
 	authUser := fs.String("user", "admin", "username for auth.login when -password is set")
 	authPass := fs.String("password", "", "optional password enabling Host-side RPC authentication middleware")
@@ -116,7 +118,15 @@ func runHost(args []string) {
 		logger.Fatalf("invalid server URL %q: %v", *serverURL, err)
 	}
 
-	router := buildHostRPCRouter(hostID, *authUser, *authPass)
+	var fileService *filesvc.Service
+	if strings.TrimSpace(*shareDir) != "" {
+		fileService, err = filesvc.New(*shareDir)
+		if err != nil {
+			logger.Fatalf("init share-dir %q failed: %v", *shareDir, err)
+		}
+	}
+
+	router := buildHostRPCRouter(hostID, *authUser, *authPass, fileService)
 	p2pMgr, err := p2p.NewManager(p2p.Config{
 		ICEServers: iceServers,
 		Router:     router,
@@ -147,11 +157,12 @@ func runHost(args []string) {
 	}
 }
 
-func buildHostRPCRouter(hostID, username, password string) *rpc.Router {
+func buildHostRPCRouter(hostID, username, password string, fileService *filesvc.Service) *rpc.Router {
 	router := rpc.NewRouter()
+	authRequired := password != ""
 
-	if password != "" {
-		authMw := rpc.NewTokenAuthenticator(12*time.Hour, "auth.login", "sys.ping")
+	if authRequired {
+		authMw := rpc.NewTokenAuthenticator(12*time.Hour, "auth.login", "auth.status", "sys.ping")
 		router.Use(authMw.Middleware())
 		router.Handle("auth.login", func(_ context.Context, sess *rpc.Session, req *rpc.Request) (rpc.Response, error) {
 			var p struct {
@@ -170,7 +181,28 @@ func buildHostRPCRouter(hostID, username, password string) *rpc.Router {
 				"user":  p.User,
 			}), nil
 		})
+	} else {
+		router.Handle("auth.login", func(_ context.Context, _ *rpc.Session, req *rpc.Request) (rpc.Response, error) {
+			var p struct {
+				User string `json:"user"`
+			}
+			_ = req.DecodeParams(&p)
+			if p.User == "" {
+				p.User = "guest"
+			}
+			return rpc.JSONResponse(map[string]string{
+				"token": "",
+				"user":  p.User,
+			}), nil
+		})
 	}
+
+	router.Handle("auth.status", func(_ context.Context, _ *rpc.Session, _ *rpc.Request) (rpc.Response, error) {
+		return rpc.JSONResponse(map[string]any{
+			"auth_required": authRequired,
+			"file_service":  fileService != nil,
+		}), nil
+	})
 
 	router.Handle("sys.ping", func(_ context.Context, sess *rpc.Session, _ *rpc.Request) (rpc.Response, error) {
 		return rpc.JSONResponse(map[string]any{
@@ -187,10 +219,15 @@ func buildHostRPCRouter(hostID, username, password string) *rpc.Router {
 			user = sess.Subject()
 		}
 		return rpc.JSONResponse(map[string]any{
-			"host_id": hostID,
-			"user":    user,
+			"host_id":      hostID,
+			"user":         user,
+			"file_service": fileService != nil,
 		}), nil
 	})
+
+	if fileService != nil {
+		fileService.Register(router)
+	}
 
 	return router
 }

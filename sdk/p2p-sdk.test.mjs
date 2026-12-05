@@ -24,10 +24,12 @@ import {
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-test('sdk/p2p-sdk.js and examples/hello-web/p2p-sdk.js stay byte-identical', () => {
+test('sdk/p2p-sdk.js and example copies stay byte-identical', () => {
   const sdkBytes = fs.readFileSync(new URL('./p2p-sdk.js', import.meta.url));
-  const demoBytes = fs.readFileSync(new URL('../examples/hello-web/p2p-sdk.js', import.meta.url));
-  assert.equal(Buffer.compare(sdkBytes, demoBytes), 0, 'demo p2p-sdk.js drifted from sdk/p2p-sdk.js');
+  const helloBytes = fs.readFileSync(new URL('../examples/hello-web/p2p-sdk.js', import.meta.url));
+  const browserBytes = fs.readFileSync(new URL('../examples/file-browser/p2p-sdk.js', import.meta.url));
+  assert.equal(Buffer.compare(sdkBytes, helloBytes), 0, 'hello-web p2p-sdk.js drifted from sdk/p2p-sdk.js');
+  assert.equal(Buffer.compare(sdkBytes, browserBytes), 0, 'file-browser p2p-sdk.js drifted from sdk/p2p-sdk.js');
 });
 
 test('splitFrames and FrameReassembler enforce <=16KB frames, DataView inputs, and idle TTL refresh', () => {
@@ -420,6 +422,15 @@ test('IncrementalSHA256 matches node:crypto across boundary sizes and arbitrary 
     }
     assert.deepEqual(inc.digest(), want, `SHA-256 mismatch at length ${len}`);
   }
+
+  // Verify 64-bit bit-length padding when totalBytes > 4 GiB (highBits > 0).
+  const bigHasher = new IncrementalSHA256();
+  bigHasher._totalBytes = 0x100000001; // 4 GiB + 1 byte -> 0x800000008 bits
+  bigHasher._block[0] = 0x61;
+  bigHasher._bufLen = 1;
+  bigHasher.digest();
+  assert.equal(bigHasher._blockView.getUint32(56, false), 0x00000008);
+  assert.equal(bigHasher._blockView.getUint32(60, false), 0x00000008);
 });
 
 test('downloadStream rejects non-Chromium browsers, streams to disk with SHA-256 verify, and aborts cleanly', async () => {

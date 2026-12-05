@@ -64,6 +64,7 @@ type Manager struct {
 	onlineRooms       map[string]*OnlineRoom
 	uploadTokens      map[string]*PendingUpload
 	claimedHosts      map[string]*ws.Conn
+	claimedBundles    map[string]string
 	maxClientsPerRoom int
 }
 
@@ -94,6 +95,7 @@ func NewManager(bindings map[string]string) (*Manager, error) {
 		onlineRooms:       make(map[string]*OnlineRoom),
 		uploadTokens:      make(map[string]*PendingUpload),
 		claimedHosts:      make(map[string]*ws.Conn),
+		claimedBundles:    make(map[string]string),
 		maxClientsPerRoom: DefaultMaxClientsPerRoom,
 	}, nil
 }
@@ -161,14 +163,21 @@ func normalizeRoomID(roomID string) string {
 	return strings.ToLower(strings.TrimSpace(roomID))
 }
 
-// ClaimRoom records hostConn as the latest authenticated session for roomID,
-// displacing any older pending or online host session for the same room.
-func (m *Manager) ClaimRoom(roomID string, hostConn *ws.Conn) {
+// ClaimRoomWithBundle records hostConn and its target bundle SHA-256 as the latest
+// authenticated session for roomID, displacing any older pending or online host session.
+// Keeping the bundle SHA-256 pinned in claimedBundles ensures concurrent cache LRU GC
+// cannot evict a hit bundle between Store.Has and ActivateRoom.
+func (m *Manager) ClaimRoomWithBundle(roomID, bundleSHA256 string, hostConn *ws.Conn) {
 	roomID = normalizeRoomID(roomID)
 
 	m.mu.Lock()
 	prevClaim := m.claimedHosts[roomID]
 	m.claimedHosts[roomID] = hostConn
+	if bundleSHA256 != "" {
+		m.claimedBundles[roomID] = bundleSHA256
+	} else {
+		delete(m.claimedBundles, roomID)
+	}
 
 	for tok, pending := range m.uploadTokens {
 		if pending.RoomID == roomID && pending.HostConn != hostConn {
@@ -187,6 +196,12 @@ func (m *Manager) ClaimRoom(roomID string, hostConn *ws.Conn) {
 		_ = prevClaim.Close()
 	}
 	closeReplacedRoom(displacedRoom, hostConn)
+}
+
+// ClaimRoom records hostConn as the latest authenticated session for roomID,
+// displacing any older pending or online host session for the same room.
+func (m *Manager) ClaimRoom(roomID string, hostConn *ws.Conn) {
+	m.ClaimRoomWithBundle(roomID, "", hostConn)
 }
 
 // ActivateRoom marks a room online with the specified bundle SHA-256 and host connection.
@@ -262,6 +277,7 @@ func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
 	m.mu.Lock()
 	if m.claimedHosts[roomID] == hostConn {
 		delete(m.claimedHosts, roomID)
+		delete(m.claimedBundles, roomID)
 	}
 	for tok, pending := range m.uploadTokens {
 		if pending.HostConn == hostConn && (hostConn != nil || pending.RoomID == roomID) {
@@ -415,6 +431,79 @@ func (m *Manager) ConsumeUploadToken(token string) (*PendingUpload, error) {
 		return nil, ErrInvalidUploadToken
 	}
 	return p, nil
+}
+
+// Stats returns point-in-time counts of configured rooms, online rooms, and active signaling clients.
+func (m *Manager) Stats() (boundRooms, onlineRooms, signalingClients int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	boundRooms = len(m.roomToHost)
+	onlineRooms = len(m.onlineRooms)
+	for _, r := range m.onlineRooms {
+		signalingClients += len(r.Clients)
+	}
+	return boundRooms, onlineRooms, signalingClients
+}
+
+// ActiveBundleSHAs returns the set of bundle SHA-256 digests currently referenced by
+// online rooms, claimed sessions, or unexpired pending uploads so cache GC never evicts live bundles.
+func (m *Manager) ActiveBundleSHAs() map[string]struct{} {
+	now := time.Now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	keep := make(map[string]struct{}, len(m.onlineRooms)+len(m.uploadTokens)+len(m.claimedBundles))
+	for _, r := range m.onlineRooms {
+		if r.BundleSHA256 != "" {
+			keep[r.BundleSHA256] = struct{}{}
+		}
+	}
+	for _, sha := range m.claimedBundles {
+		if sha != "" {
+			keep[sha] = struct{}{}
+		}
+	}
+	for _, p := range m.uploadTokens {
+		if now.Before(p.ExpiresAt) && p.BundleSHA256 != "" {
+			keep[p.BundleSHA256] = struct{}{}
+		}
+	}
+	return keep
+}
+
+// CloseAll closes all active and claimed WebSocket connections during server shutdown.
+func (m *Manager) CloseAll() {
+	m.mu.Lock()
+	var conns []*ws.Conn
+	seen := make(map[*ws.Conn]struct{})
+	addConn := func(c *ws.Conn) {
+		if c == nil {
+			return
+		}
+		if _, dup := seen[c]; !dup {
+			seen[c] = struct{}{}
+			conns = append(conns, c)
+		}
+	}
+
+	for _, hc := range m.claimedHosts {
+		addConn(hc)
+	}
+	for _, r := range m.onlineRooms {
+		addConn(r.HostConn)
+		for _, cl := range r.Clients {
+			addConn(cl.Conn)
+		}
+	}
+	m.claimedHosts = make(map[string]*ws.Conn)
+	m.claimedBundles = make(map[string]string)
+	m.onlineRooms = make(map[string]*OnlineRoom)
+	m.uploadTokens = make(map[string]*PendingUpload)
+	m.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 func randomHex(nBytes int) string {

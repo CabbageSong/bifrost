@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http/httptest"
@@ -13,7 +15,9 @@ import (
 
 	"github.com/p2p-web/p2p-web/internal/auth"
 	"github.com/p2p-web/p2p-web/internal/bundle"
+	"github.com/p2p-web/p2p-web/internal/filesvc"
 	"github.com/p2p-web/p2p-web/internal/room"
+	"github.com/p2p-web/p2p-web/internal/rpc"
 	"github.com/p2p-web/p2p-web/internal/server"
 )
 
@@ -139,5 +143,73 @@ func TestResolveUploadURLPreventsSSRF(t *testing.T) {
 		if _, _, err := deriveURLs(badServer); err == nil {
 			t.Fatalf("expected deriveURLs error for %q", badServer)
 		}
+	}
+}
+
+func TestBuildHostRPCRouterWithFileServiceAndAuth(t *testing.T) {
+	shareDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shareDir, "hello.txt"), []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := filesvc.New(shareDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	router := buildHostRPCRouter("host_abc", "admin", "s3cr3t", svc)
+	sess := rpc.NewSession(rpc.SessionConfig{PeerID: "c_1", Router: router}, func(_ []byte) error { return nil })
+	defer sess.Close()
+
+	// 1. auth.status is public and reports auth_required=true, file_service=true.
+	statusResp, err := router.Dispatch(context.Background(), sess, &rpc.Request{Method: "auth.status"})
+	if err != nil {
+		t.Fatalf("auth.status failed: %v", err)
+	}
+	statusBytes, _ := json.Marshal(statusResp.Data)
+	var statusObj struct {
+		AuthRequired bool `json:"auth_required"`
+		FileService  bool `json:"file_service"`
+	}
+	_ = json.Unmarshal(statusBytes, &statusObj)
+	if !statusObj.AuthRequired || !statusObj.FileService {
+		t.Fatalf("unexpected auth.status: %+v", statusObj)
+	}
+
+	// 2. fs.list blocked before login.
+	_, err = router.Dispatch(context.Background(), sess, &rpc.Request{
+		Method: "fs.list",
+		Params: json.RawMessage(`{"path":"/"}`),
+	})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != rpc.ErrCodeUnauthorized {
+		t.Fatalf("expected UNAUTHORIZED before login, got %v", err)
+	}
+
+	// 3. auth.login succeeds and binds session token; fs.list then succeeds.
+	loginResp, err := router.Dispatch(context.Background(), sess, &rpc.Request{
+		Method: "auth.login",
+		Params: json.RawMessage(`{"user":"admin","pass":"s3cr3t"}`),
+	})
+	if err != nil {
+		t.Fatalf("auth.login failed: %v", err)
+	}
+	if sess.AuthToken() == "" || loginResp.Data == nil {
+		t.Fatal("expected token issued and bound to session")
+	}
+
+	listResp, err := router.Dispatch(context.Background(), sess, &rpc.Request{
+		Method: "fs.list",
+		Params: json.RawMessage(`{"path":"/"}`),
+	})
+	if err != nil {
+		t.Fatalf("authenticated fs.list failed: %v", err)
+	}
+	if listResp.Data == nil {
+		t.Fatal("expected non-nil fs.list data")
+	}
+
+	// 4. Verify examples/file-browser packs cleanly as a self-contained static bundle.
+	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "file-browser")); err != nil {
+		t.Fatalf("PackDir examples/file-browser failed: %v", err)
 	}
 }

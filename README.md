@@ -11,6 +11,7 @@
 * [系统架构设计](docs/architecture.md)
 * [前端 SDK 与传输协议规范](docs/sdk.md)
 * [分阶段实现路线图](docs/roadmap.md)
+* [生产部署与运维指引](docs/deployment.md)
 * [Agent 与工程协作规范](AGENTS.md)
 
 ## 目录结构
@@ -22,16 +23,19 @@ p2p-web/
 │   └── host/            # 内网 Host 客户端入口（密钥生成、打包、注册、信令接入）
 ├── internal/
 │   ├── auth/            # P-256 密钥生成、公钥编码、防重放签名与验签
-│   ├── bundle/          # 静态前端 Zip 打包、SHA-256 校验、防路径穿越解压与 CAS 缓存
-│   ├── p2p/             # Host 侧纯 STUN WebRTC PeerConnection 管理与背压发送器
+│   ├── bundle/          # 静态前端 Zip 打包、SHA-256 校验、防路径穿越解压、CAS 缓存与 LRU GC
+│   ├── filesvc/         # Host 侧沙盒化目录浏览、缩略图预览与流式下载 RPC 服务
+│   ├── p2p/             # Host 侧纯 STUN WebRTC PeerConnection、流式通道与背压发送器
 │   ├── protocol/        # Host/Client 与 Server 之间的信令及注册协议定义
 │   ├── room/            # room_id <-> host_id 静态绑定表与在线房间状态管理
 │   ├── rpc/             # DataChannel rpc 控制信道 <=16KB 二进制分片重组器与鉴权中间件
-│   ├── server/          # HTTP 静态托管、SPA 回退、Host 上传接口与信令路由
+│   ├── server/          # HTTP 静态托管、SPA 回退、IP 限流、Prometheus 指标与信令路由
 │   └── ws/              # 零外部依赖的 RFC 6455 WebSocket 实现（服务端 & 客户端）
 ├── sdk/                 # 浏览器端零依赖 ES Module 基础库 (p2p-sdk.js) 与自动化测试
-├── examples/            # 示例静态前端页面
-├── docs/                # 架构、SDK 与路线图文档
+├── examples/
+│   ├── hello-web/       # 基础 P2P Ping 演示页
+│   └── file-browser/    # 完整示例：鉴权登录、目录浏览、缩略图预览与防 OOM 大文件流式下载
+├── docs/                # 架构、SDK、部署与路线图文档
 ├── AGENTS.md
 └── go.mod
 ```
@@ -79,10 +83,12 @@ go run ./cmd/server \
 go run ./cmd/host run \
   -key ./host.key \
   -server http://127.0.0.1:8080 \
-  -web-dir ./examples/hello-web
+  -web-dir ./examples/file-browser \
+  -share-dir ./shared \
+  -password secret
 ```
 
-Host 会自动将 `./examples/hello-web` 打包为 zip 并计算 SHA-256，携带防重放签名连接 Server；若 Server 缓存未命中，会自动上传并激活房间。
+Host 会自动将 `./examples/file-browser` 打包为 zip 并计算 SHA-256，携带防重放签名连接 Server；若 Server 缓存未命中，会自动上传并激活房间。也可先用 `-web-dir ./examples/hello-web` 测试基础信令与 P2P Ping。
 
 ### 5. 访问静态页面
 

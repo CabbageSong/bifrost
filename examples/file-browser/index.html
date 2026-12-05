@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>P2P File Browser</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge">P2P</span>
+      <h1>WebRTC 文件浏览器</h1>
+    </div>
+    <div id="connBadge" class="status connecting">正在建立纯 P2P 连接...</div>
+  </header>
+
+  <main class="container">
+    <div id="alertBox" class="alert hidden" role="alert"></div>
+
+    <section id="loginPanel" class="card login-card hidden">
+      <h2>Host 访问鉴权</h2>
+      <p class="hint">鉴权通过加密 WebRTC DataChannel 直接与内网 Host 点对点完成，不经过信令服务器。</p>
+      <form id="loginForm">
+        <label>
+          用户名
+          <input id="userInput" type="text" value="admin" autocomplete="username" required />
+        </label>
+        <label>
+          密码
+          <input id="passInput" type="password" autocomplete="current-password" required />
+        </label>
+        <button id="loginBtn" type="submit" class="btn primary">登录</button>
+      </form>
+    </section>
+
+    <section id="browserPanel" class="card hidden">
+      <div class="toolbar">
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="目录路径"></nav>
+        <button id="refreshBtn" type="button" class="btn">刷新</button>
+      </div>
+
+      <div id="downloadBar" class="download-bar hidden">
+        <div class="download-info">
+          <span id="downloadName">正在流式落盘...</span>
+          <span id="downloadStats">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="downloadFill" class="progress-fill"></div>
+        </div>
+        <button id="cancelDownloadBtn" type="button" class="btn danger small">取消</button>
+      </div>
+
+      <table class="file-table">
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th class="col-size">大小</th>
+            <th class="col-time">修改时间</th>
+            <th class="col-actions">操作</th>
+          </tr>
+        </thead>
+        <tbody id="fileListBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="previewBackdrop"></div>
+    <div class="modal-content card">
+      <div class="modal-header">
+        <h3 id="previewTitle">缩略图预览</h3>
+        <button id="closePreviewBtn" type="button" class="btn small">关闭</button>
+      </div>
+      <div class="preview-stage">
+        <img id="previewImg" alt="图片缩略图预览" />
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

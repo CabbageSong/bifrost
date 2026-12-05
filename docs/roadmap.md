@@ -40,7 +40,7 @@
   * `p2p-sdk.js` 集成 `downloadStream`（强依赖 Chromium `window.showSaveFilePicker`，不支持直接抛出 `ERR_UNSUPPORTED_BROWSER`）与 `openReadStream`。
   * 大文件（GB 级）传输吞吐与内存稳定性验证。
 
-## 阶段四：参考示例与工程加固
+## 阶段四：参考示例与工程加固（已完成）
 
 **目标**：提供开箱即用的原生 HTML/JS 示例前端模板，并完善生产级运维与稳定性能力。
 

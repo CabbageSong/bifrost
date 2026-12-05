@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPackDirAndStorePut(t *testing.T) {
@@ -166,5 +167,72 @@ func TestStoreLimitsCachedVerifyReservedPathAndConcurrency(t *testing.T) {
 	// Cached SHA must still reject corrupted/forged upload body!
 	if err := store.Put(validSHA, bytes.NewReader([]byte("forged-bytes"))); !errors.Is(err, ErrSHA256Mismatch) {
 		t.Fatalf("expected ErrSHA256Mismatch on cached SHA with bad payload, got %v", err)
+	}
+}
+
+func TestStoreLRUPruneAndTempCleanup(t *testing.T) {
+	cacheDir := t.TempDir()
+	// Create stale temp artifacts that NewStore must sweep on startup.
+	_ = os.MkdirAll(filepath.Join(cacheDir, ".extract-stale"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cacheDir, ".trash-stale"), 0o755)
+	_ = os.WriteFile(filepath.Join(cacheDir, ".upload-stale.zip"), []byte("x"), 0o644)
+
+	store, err := NewStore(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leftover := range []string{".extract-stale", ".trash-stale", ".upload-stale.zip"} {
+		if _, err := os.Stat(filepath.Join(cacheDir, leftover)); !os.IsNotExist(err) {
+			t.Fatalf("expected stale temp artifact %s to be cleaned up", leftover)
+		}
+	}
+
+	makeBundle := func(tag string, payloadBytes int) string {
+		t.Helper()
+		d := t.TempDir()
+		_ = os.WriteFile(filepath.Join(d, "index.html"), []byte("<h1>"+tag+"</h1>"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "data.bin"), bytes.Repeat([]byte(tag[:1]), payloadBytes), 0o644)
+		raw, sha, err := PackDir(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(sha, bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+
+	sha1 := makeBundle("A", 1000)
+	sha2 := makeBundle("B", 1000)
+	sha3 := makeBundle("C", 1000)
+
+	// Explicitly order timestamps: sha1 oldest, sha2 middle, sha3 newest.
+	base := time.Now().Add(-3 * time.Hour)
+	_ = os.Chtimes(filepath.Join(cacheDir, sha1), base, base)
+	_ = os.Chtimes(filepath.Join(cacheDir, sha2), base.Add(time.Hour), base.Add(time.Hour))
+	_ = os.Chtimes(filepath.Join(cacheDir, sha3), base.Add(2*time.Hour), base.Add(2*time.Hour))
+
+	// Touch sha1 via Dir() so sha2 becomes the true LRU entry, and pin sha2 in keepSHAs.
+	if _, err := store.Dir(sha1); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(cacheDir, sha3), base.Add(30*time.Minute), base.Add(30*time.Minute))
+	// Order now: sha3 (base+30m) < sha2 (base+1h, pinned) < sha1 (now)
+
+	removed, freed, err := store.Prune(2200, map[string]struct{}{sha2: {}})
+	if err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+	if removed != 1 || freed <= 0 {
+		t.Fatalf("expected 1 bundle removed, got removed=%d freed=%d", removed, freed)
+	}
+	if store.Has(sha3) {
+		t.Fatalf("expected unpinned oldest sha3 to be evicted")
+	}
+	if !store.Has(sha2) {
+		t.Fatalf("expected pinned sha2 to be preserved")
+	}
+	if !store.Has(sha1) {
+		t.Fatalf("expected recently-used sha1 to be preserved")
 	}
 }

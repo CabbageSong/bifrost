@@ -650,3 +650,164 @@ func TestReservedPathCanonicalizationAndRollbackETag(t *testing.T) {
 		t.Fatalf("expected unauthenticated host connection to be closed on AuthTimeout, got %+v", msg)
 	}
 }
+
+func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
+	// 1. Test IPRateLimiter + proxy IP extraction anti-spoofing.
+	limiter := NewIPRateLimiter(1, 2)
+	now := time.Now()
+	if !limiter.Allow("203.0.113.10", now) || !limiter.Allow("203.0.113.10", now) {
+		t.Fatal("expected initial burst of 2 to pass")
+	}
+	if limiter.Allow("203.0.113.10", now) {
+		t.Fatal("expected 3rd request in same instant to be rate limited")
+	}
+	if !limiter.Allow("203.0.113.10", now.Add(time.Second)) {
+		t.Fatal("expected token refill after 1s")
+	}
+
+	reqSpoof, _ := http.NewRequest(http.MethodGet, "http://example.com/_p2p/signal", nil)
+	reqSpoof.RemoteAddr = "10.0.0.2:12345"
+	reqSpoof.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.77")
+	if got := extractClientIP(reqSpoof, true); got != "198.51.100.77" {
+		t.Fatalf("expected rightmost XFF IP 198.51.100.77, got %q", got)
+	}
+	reqSpoof.Header.Set("X-Real-IP", "192.0.2.55")
+	if got := extractClientIP(reqSpoof, true); got != "192.0.2.55" {
+		t.Fatalf("expected X-Real-IP 192.0.2.55 to take precedence, got %q", got)
+	}
+	if got := extractClientIP(reqSpoof, false); got != "10.0.0.2" {
+		t.Fatalf("expected RemoteAddr when trustProxy=false, got %q", got)
+	}
+
+	// 2. Test HTTP 429 rate limiting, Prometheus /_p2p/metrics auth, and automatic bundle LRU GC.
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	dirOld := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirOld, "index.html"), []byte("old-bundle"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirOld, "pad.bin"), bytes.Repeat([]byte("O"), 4000), 0o644)
+	zipOld, shaOld, _ := bundle.PackDir(dirOld)
+
+	dirNew := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirNew, "index.html"), []byte("new-bundle"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirNew, "pad.bin"), bytes.Repeat([]byte("N"), 4000), 0o644)
+	zipNew, shaNew, _ := bundle.PackDir(dirNew)
+
+	rooms, _ := room.NewManager(map[string]string{"demo": hostID})
+	store, _ := bundle.NewStore(t.TempDir())
+	_ = store.Put(shaOld, bytes.NewReader(zipOld))
+
+	srv := New(Config{
+		BaseDomain:       "example.com",
+		SignalRatePerSec: 10,
+		SignalBurst:      3,
+		CacheMaxBytes:    5000, // Only enough for 1 bundle (~4KB); uploading shaNew must GC shaOld.
+		MetricsToken:     "secret-metrics-tok",
+		Logger:           log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Register and upload shaNew -> triggers maybePruneBundleCache which should evict shaOld.
+	hostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostConn.Close()
+	tsNow := time.Now().Unix()
+	sig, _ := auth.SignRegistration(hostKey, shaNew, tsNow)
+	_ = hostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       hostID,
+		BundleSHA256: shaNew,
+		Timestamp:    tsNow,
+		Signature:    sig,
+	})
+	var upReqMsg protocol.Message
+	if err := hostConn.ReadJSON(&upReqMsg); err != nil || upReqMsg.Type != protocol.TypeUploadRequired {
+		t.Fatalf("expected upload_required, got %+v (err=%v)", upReqMsg, err)
+	}
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+upReqMsg.UploadURL, bytes.NewReader(zipNew))
+	upReq.Header.Set("X-Upload-Token", upReqMsg.UploadToken)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 upload, got %d", upResp.StatusCode)
+	}
+
+	var regMsg protocol.Message
+	_ = hostConn.ReadJSON(&regMsg)
+
+	// Wait briefly for async LRU GC goroutine to finish.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if !store.Has(shaOld) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if store.Has(shaOld) {
+		t.Fatalf("expected old unused bundle %s to be evicted by LRU GC", shaOld)
+	}
+	if !store.Has(shaNew) {
+		t.Fatalf("expected active bundle %s to be preserved by LRU GC", shaNew)
+	}
+
+	// Hit static route once to increment counter.
+	sReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	sReq.Host = "demo.example.com"
+	sRes, _ := http.DefaultClient.Do(sReq)
+	_ = sRes.Body.Close()
+
+	// Trigger rate limit on /_p2p/signal (burst=3, already consumed 2 requests for register+upload).
+	var got429 bool
+	for i := 0; i < 6; i++ {
+		rlReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathClientSignal, nil)
+		rlReq.Host = "demo.example.com"
+		rlRes, _ := http.DefaultClient.Do(rlReq)
+		_ = rlRes.Body.Close()
+		if rlRes.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected 429 Too Many Requests when exceeding signaling burst")
+	}
+
+	// Metrics endpoint must reject missing/wrong Bearer token.
+	unauthRes, _ := http.Get(ts.URL + PathMetrics)
+	_ = unauthRes.Body.Close()
+	if unauthRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without metrics token, got %d", unauthRes.StatusCode)
+	}
+
+	mReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathMetrics, nil)
+	mReq.Header.Set("Authorization", "Bearer secret-metrics-tok")
+	mRes, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricsBody, _ := io.ReadAll(mRes.Body)
+	_ = mRes.Body.Close()
+	if mRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 metrics with Bearer token, got %d", mRes.StatusCode)
+	}
+	bodyStr := string(metricsBody)
+	for _, expectedMetric := range []string{
+		"p2pweb_bound_rooms 1",
+		"p2pweb_online_rooms 1",
+		"p2pweb_http_static_requests_total 1",
+		"p2pweb_host_registrations_total 1",
+		"p2pweb_bundle_uploads_total 1",
+		"p2pweb_rate_limited_total",
+	} {
+		if !strings.Contains(bodyStr, expectedMetric) {
+			t.Fatalf("metrics output missing %q:\n%s", expectedMetric, bodyStr)
+		}
+	}
+}
