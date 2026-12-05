@@ -1233,8 +1233,11 @@ export class P2PClient {
             // Ignore.
           }
         }, 3000);
+        const clearFallback = () => clearTimeout(abortFallback);
+        dc.onclose = clearFallback;
+        dc.onerror = clearFallback;
         dc.onopen = () => {
-          clearTimeout(abortFallback);
+          clearFallback();
           try {
             dc.send(encodeStreamAbort(pendingAbortOnOpen));
           } catch {

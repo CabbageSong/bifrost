@@ -147,6 +147,7 @@ func PackDir(dir string) ([]byte, string, error) {
 // Store is a content-addressable filesystem cache keyed by bundle SHA-256.
 type Store struct {
 	baseDir              string
+	mu                   sync.RWMutex
 	pruneMu              sync.Mutex
 	MaxCompressedBytes   int64
 	MaxUncompressedBytes int64
@@ -174,8 +175,7 @@ func NewStore(baseDir string) (*Store, error) {
 	}, nil
 }
 
-// Has returns true if a validated bundle for sha256Hex is already extracted on disk.
-func (s *Store) Has(sha256Hex string) bool {
+func (s *Store) hasLocked(sha256Hex string) bool {
 	if !IsValidSHA256(sha256Hex) {
 		return false
 	}
@@ -184,9 +184,24 @@ func (s *Store) Has(sha256Hex string) bool {
 	return err == nil && !st.IsDir()
 }
 
+// Has returns true if a validated bundle for sha256Hex is already extracted on disk.
+func (s *Store) Has(sha256Hex string) bool {
+	if !IsValidSHA256(sha256Hex) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hasLocked(sha256Hex)
+}
+
 // Dir returns the extracted directory path for a cached bundle and refreshes its LRU timestamp.
 func (s *Store) Dir(sha256Hex string) (string, error) {
-	if !s.Has(sha256Hex) {
+	if !IsValidSHA256(sha256Hex) {
+		return "", ErrBundleNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.hasLocked(sha256Hex) {
 		return "", ErrBundleNotFound
 	}
 	dir := filepath.Join(s.baseDir, sha256Hex)
@@ -200,6 +215,8 @@ func (s *Store) Touch(sha256Hex string) {
 	if !IsValidSHA256(sha256Hex) {
 		return
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	now := time.Now()
 	_ = os.Chtimes(filepath.Join(s.baseDir, sha256Hex), now, now)
 }
@@ -212,8 +229,18 @@ type cachedEntry struct {
 }
 
 // Prune evicts least-recently-used cached bundles until total disk usage is <= maxTotalBytes.
-// Any SHA-256 present in keepSHAs (e.g. currently online or pending rooms) is strictly preserved.
+// Any SHA-256 present in keepSHAs is preserved.
 func (s *Store) Prune(maxTotalBytes int64, keepSHAs map[string]struct{}) (removed int, freedBytes int64, err error) {
+	return s.PruneWithPinCheck(maxTotalBytes, func(sha string) bool {
+		_, pinned := keepSHAs[sha]
+		return pinned
+	})
+}
+
+// PruneWithPinCheck evicts least-recently-used cached bundles until total disk usage is <= maxTotalBytes,
+// calling isPinned under Store's write lock immediately prior to eviction so concurrently registered
+// or touched bundles cannot be evicted due to stale snapshots.
+func (s *Store) PruneWithPinCheck(maxTotalBytes int64, isPinned func(sha string) bool) (removed int, freedBytes int64, err error) {
 	if maxTotalBytes <= 0 {
 		return 0, 0, nil
 	}
@@ -262,12 +289,25 @@ func (s *Store) Prune(maxTotalBytes int64, keepSHAs map[string]struct{}) (remove
 		if totalBytes <= maxTotalBytes {
 			break
 		}
-		if _, pinned := keepSHAs[e.sha]; pinned {
+		if isPinned != nil && isPinned(e.sha) {
 			continue
 		}
-		// Atomically rename before removal so concurrent Store.Has(sha) never sees a half-deleted directory!
+
 		trashDir := filepath.Join(s.baseDir, fmt.Sprintf(".trash-%s-%d", e.sha[:12], time.Now().UnixNano()))
-		if renameErr := os.Rename(e.dirPath, trashDir); renameErr != nil {
+		evicted := false
+
+		s.mu.Lock()
+		// Re-check pin status and directory mtime atomically under write lock before renaming.
+		if isPinned == nil || !isPinned(e.sha) {
+			if curInfo, statErr := os.Stat(e.dirPath); statErr == nil && !curInfo.ModTime().After(e.modTime) {
+				if renameErr := os.Rename(e.dirPath, trashDir); renameErr == nil {
+					evicted = true
+				}
+			}
+		}
+		s.mu.Unlock()
+
+		if !evicted {
 			continue
 		}
 		_ = os.RemoveAll(trashDir)
@@ -312,8 +352,18 @@ func (s *Store) Put(expectedSHA256 string, r io.Reader) error {
 		if actualSHA != expectedSHA256 {
 			return fmt.Errorf("%w: expected %s, got %s", ErrSHA256Mismatch, expectedSHA256, actualSHA)
 		}
-		s.Touch(expectedSHA256)
-		return nil
+		// Confirm the directory was not concurrently evicted by Prune; never report success if absent.
+		s.mu.RLock()
+		stillCached := s.hasLocked(expectedSHA256)
+		if stillCached {
+			now := time.Now()
+			_ = os.Chtimes(filepath.Join(s.baseDir, expectedSHA256), now, now)
+		}
+		s.mu.RUnlock()
+		if stillCached {
+			return nil
+		}
+		return fmt.Errorf("%w: evicted concurrently during upload verification", ErrBundleNotFound)
 	}
 
 	tmpZip, err := os.CreateTemp(s.baseDir, ".upload-*.zip")
@@ -363,12 +413,19 @@ func (s *Store) Put(expectedSHA256 string, r io.Reader) error {
 	}
 
 	finalDir := filepath.Join(s.baseDir, expectedSHA256)
-	if err := os.Rename(tmpExtractDir, finalDir); err != nil {
-		// Another concurrent upload may have completed first.
-		if s.Has(expectedSHA256) {
+	s.mu.Lock()
+	renameErr := os.Rename(tmpExtractDir, finalDir)
+	alreadyCached := renameErr != nil && s.hasLocked(expectedSHA256)
+	if alreadyCached {
+		now := time.Now()
+		_ = os.Chtimes(finalDir, now, now)
+	}
+	s.mu.Unlock()
+	if renameErr != nil {
+		if alreadyCached {
 			return nil
 		}
-		return fmt.Errorf("commit bundle dir: %w", err)
+		return fmt.Errorf("commit bundle dir: %w", renameErr)
 	}
 	cleanupTmpDir = false
 	return nil

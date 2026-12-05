@@ -37,7 +37,7 @@
 
 1. **原样透传 `Host` 请求头**：Server 依赖 `Host` 头提取子域名 `room_id` 并校验 Client WebSocket 的 `Origin` 头。
 2. **完整支持 WebSocket Upgrade 与上传包体**：`/_p2p/host/register` 与 `/_p2p/signal` 均为长连接 WebSocket；`/_p2p/host/bundle` 默认最大接收 `50 MiB` Zip。
-3. **开启 `-trust-proxy`**：在 Server 启用 `-trust-proxy` 时，请确保反向代理显式覆写 `X-Real-IP` 为真实客户端地址（`$remote_addr`），避免请求方伪造 `X-Forwarded-For` 绕过 IP 限流。
+3. **开启 `-trust-proxy`**：当 Server 位于反向代理后时可启用 `-trust-proxy`（默认仅信任 `-trusted-proxies` 指定的回环与内网网段，如 `127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`）；生产环境建议同时让 Server 仅监听回环端口（如 `-listen 127.0.0.1:8080`）并将 `-trusted-proxies` 收敛为反代主机 IP，且反向代理必须强制覆写 `X-Real-IP` 为 `$remote_addr`，防止客户端伪造请求头绕过限流。
 
 ### Nginx 示例
 
@@ -79,7 +79,7 @@ server {
 
 ### Caddy 示例
 
-Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`：
+Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须**显式添加 `header_up X-Real-IP {remote_host}` 以防客户端伪造 `X-Real-IP` 绕过限流：
 
 ```caddyfile
 *.example.com {

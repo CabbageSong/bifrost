@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -124,6 +125,9 @@ func runHost(args []string) {
 		if err != nil {
 			logger.Fatalf("init share-dir %q failed: %v", *shareDir, err)
 		}
+		if *authPass == "" {
+			logger.Printf("WARNING: -share-dir %q enabled without -password; shared files are accessible without authentication!", *shareDir)
+		}
 	}
 
 	router := buildHostRPCRouter(hostID, *authUser, *authPass, fileService)
@@ -162,9 +166,25 @@ func buildHostRPCRouter(hostID, username, password string, fileService *filesvc.
 	authRequired := password != ""
 
 	if authRequired {
+		const (
+			maxAuthFailures = 5
+			authLockoutDur  = 30 * time.Second
+		)
+		var authMu sync.Mutex
+		failCount := 0
+		lockedUntil := time.Time{}
+
 		authMw := rpc.NewTokenAuthenticator(12*time.Hour, "auth.login", "auth.status", "sys.ping")
 		router.Use(authMw.Middleware())
 		router.Handle("auth.login", func(_ context.Context, sess *rpc.Session, req *rpc.Request) (rpc.Response, error) {
+			now := time.Now()
+			authMu.Lock()
+			if now.Before(lockedUntil) {
+				authMu.Unlock()
+				return rpc.Response{}, rpc.NewError(rpc.ErrCodeTooManyRequests, "too many failed login attempts; retry later")
+			}
+			authMu.Unlock()
+
 			var p struct {
 				User string `json:"user"`
 				Pass string `json:"pass"`
@@ -173,8 +193,21 @@ func buildHostRPCRouter(hostID, username, password string, fileService *filesvc.
 				return rpc.Response{}, err
 			}
 			if !rpc.ConstantTimeEqual(p.User, username) || !rpc.ConstantTimeEqual(p.Pass, password) {
+				authMu.Lock()
+				failCount++
+				if failCount >= maxAuthFailures {
+					lockedUntil = time.Now().Add(authLockoutDur)
+					failCount = 0
+				}
+				authMu.Unlock()
 				return rpc.Response{}, rpc.NewError(rpc.ErrCodeUnauthorized, "invalid username or password")
 			}
+
+			authMu.Lock()
+			failCount = 0
+			lockedUntil = time.Time{}
+			authMu.Unlock()
+
 			token := authMw.IssueToken(sess, p.User)
 			return rpc.JSONResponse(map[string]string{
 				"token": token,

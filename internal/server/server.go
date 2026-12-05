@@ -51,6 +51,7 @@ type Config struct {
 	SignalBurst       int
 	DisableRateLimit  bool
 	TrustProxyHeaders bool
+	TrustedProxyCIDRs []string
 	CacheMaxBytes     int64
 	MetricsToken      string
 	Logger            *log.Logger
@@ -66,14 +67,18 @@ type serverMetrics struct {
 
 // Server handles wildcard-subdomain static hosting, host registration, and WebRTC signaling relay.
 type Server struct {
-	cfg     Config
-	rooms   *room.Manager
-	store   *bundle.Store
-	replays *auth.ReplayCache
-	limiter *IPRateLimiter
-	pruneMu sync.Mutex
-	metrics serverMetrics
-	log     *log.Logger
+	cfg            Config
+	rooms          *room.Manager
+	store          *bundle.Store
+	replays        *auth.ReplayCache
+	limiter        *IPRateLimiter
+	metricsLimiter *IPRateLimiter
+	trustedProxies []*net.IPNet
+	pruneMu        sync.Mutex
+	pruneRunning   bool
+	prunePending   bool
+	metrics        serverMetrics
+	log            *log.Logger
 }
 
 // New creates a configured Server instance.
@@ -100,7 +105,7 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = 5 * time.Second
 	}
-	var limiter *IPRateLimiter
+	var limiter, metricsLimiter *IPRateLimiter
 	if !cfg.DisableRateLimit {
 		rate := cfg.SignalRatePerSec
 		if rate <= 0 {
@@ -111,18 +116,30 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 			burst = DefaultSignalBurst
 		}
 		limiter = NewIPRateLimiter(rate, burst)
+		metricsLimiter = NewIPRateLimiter(10, 20)
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.New(os.Stdout, "[server] ", log.LstdFlags)
 	}
+	trusted := defaultTrustedProxies()
+	if len(cfg.TrustedProxyCIDRs) > 0 {
+		parsed, err := ParseTrustedProxies(cfg.TrustedProxyCIDRs)
+		if err != nil {
+			logger.Printf("warning: invalid TrustedProxyCIDRs (%v), using defaults", err)
+		} else {
+			trusted = parsed
+		}
+	}
 	return &Server{
-		cfg:     cfg,
-		rooms:   rooms,
-		store:   store,
-		replays: auth.NewReplayCache(0),
-		limiter: limiter,
-		log:     logger,
+		cfg:            cfg,
+		rooms:          rooms,
+		store:          store,
+		replays:        auth.NewReplayCache(0),
+		limiter:        limiter,
+		metricsLimiter: metricsLimiter,
+		trustedProxies: trusted,
+		log:            logger,
 	}
 }
 
@@ -143,6 +160,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w, r)
 		return
 	case PathMetrics:
+		if !s.allowRateWith(s.metricsLimiter, w, r) {
+			return
+		}
 		s.handleMetrics(w, r)
 		return
 	case PathHostRegister:
@@ -182,11 +202,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allowRate(w http.ResponseWriter, r *http.Request) bool {
-	if s.limiter == nil {
+	return s.allowRateWith(s.limiter, w, r)
+}
+
+func (s *Server) allowRateWith(limiter *IPRateLimiter, w http.ResponseWriter, r *http.Request) bool {
+	if limiter == nil {
 		return true
 	}
-	ip := extractClientIP(r, s.cfg.TrustProxyHeaders)
-	if !s.limiter.Allow(ip, time.Now()) {
+	ip := extractClientIP(r, s.cfg.TrustProxyHeaders, s.trustedProxies)
+	if !limiter.Allow(ip, time.Now()) {
 		s.metrics.rateLimitedTotal.Add(1)
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return false
@@ -201,6 +225,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
@@ -224,6 +251,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+	} else {
+		// When no -metrics-token is configured, restrict metrics exposure to loopback clients only.
+		clientIP := net.ParseIP(extractClientIP(r, s.cfg.TrustProxyHeaders, s.trustedProxies))
+		if clientIP == nil || !clientIP.IsLoopback() {
+			http.Error(w, "metrics access restricted to loopback unless -metrics-token is set", http.StatusForbidden)
+			return
+		}
 	}
 
 	var boundRooms, onlineRooms, sigClients int
@@ -233,6 +267,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	fmt.Fprintf(w, "# HELP p2pweb_bound_rooms Total configured room bindings.\n")
 	fmt.Fprintf(w, "# TYPE p2pweb_bound_rooms gauge\n")
 	fmt.Fprintf(w, "p2pweb_bound_rooms %d\n", boundRooms)
@@ -709,14 +746,29 @@ func (s *Server) maybePruneBundleCache() {
 	if s.cfg.CacheMaxBytes <= 0 || s.store == nil || s.rooms == nil {
 		return
 	}
-	if !s.pruneMu.TryLock() {
+	s.pruneMu.Lock()
+	if s.pruneRunning {
+		s.prunePending = true
+		s.pruneMu.Unlock()
 		return
 	}
+	s.pruneRunning = true
+	s.pruneMu.Unlock()
+
 	go func() {
-		defer s.pruneMu.Unlock()
-		keep := s.rooms.ActiveBundleSHAs()
-		if removed, freed, err := s.store.Prune(s.cfg.CacheMaxBytes, keep); err == nil && removed > 0 {
-			s.log.Printf("bundle cache LRU GC removed %d bundle(s), freed %d bytes", removed, freed)
+		for {
+			if removed, freed, err := s.store.PruneWithPinCheck(s.cfg.CacheMaxBytes, s.rooms.IsBundleActive); err == nil && removed > 0 {
+				s.log.Printf("bundle cache LRU GC removed %d bundle(s), freed %d bytes", removed, freed)
+			}
+
+			s.pruneMu.Lock()
+			if !s.prunePending {
+				s.pruneRunning = false
+				s.pruneMu.Unlock()
+				return
+			}
+			s.prunePending = false
+			s.pruneMu.Unlock()
 		}
 	}()
 }

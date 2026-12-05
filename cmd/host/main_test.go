@@ -208,7 +208,50 @@ func TestBuildHostRPCRouterWithFileServiceAndAuth(t *testing.T) {
 		t.Fatal("expected non-nil fs.list data")
 	}
 
-	// 4. Verify examples/file-browser packs cleanly as a self-contained static bundle.
+	// 4. Repeated failed logins trigger brute-force rate limit (TOO_MANY_REQUESTS).
+	sess2 := rpc.NewSession(rpc.SessionConfig{PeerID: "c_2", Router: router}, func(_ []byte) error { return nil })
+	defer sess2.Close()
+	for i := 0; i < 5; i++ {
+		_, failErr := router.Dispatch(context.Background(), sess2, &rpc.Request{
+			Method: "auth.login",
+			Params: json.RawMessage(`{"user":"admin","pass":"wrong"}`),
+		})
+		if !errors.As(failErr, &rpcErr) || rpcErr.Code != rpc.ErrCodeUnauthorized {
+			t.Fatalf("attempt %d expected UNAUTHORIZED, got %v", i, failErr)
+		}
+	}
+	_, lockedErr := router.Dispatch(context.Background(), sess2, &rpc.Request{
+		Method: "auth.login",
+		Params: json.RawMessage(`{"user":"admin","pass":"s3cr3t"}`),
+	})
+	if !errors.As(lockedErr, &rpcErr) || rpcErr.Code != rpc.ErrCodeTooManyRequests {
+		t.Fatalf("expected TOO_MANY_REQUESTS lockout after 5 failures, got %v", lockedErr)
+	}
+
+	// 5. No-password router allows unauthenticated fs.list and reports auth_required=false.
+	openRouter := buildHostRPCRouter("host_open", "admin", "", svc)
+	openSess := rpc.NewSession(rpc.SessionConfig{PeerID: "c_open", Router: openRouter}, func(_ []byte) error { return nil })
+	defer openSess.Close()
+	openStatus, err := openRouter.Dispatch(context.Background(), openSess, &rpc.Request{Method: "auth.status"})
+	if err != nil {
+		t.Fatalf("open auth.status failed: %v", err)
+	}
+	openBytes, _ := json.Marshal(openStatus.Data)
+	var openStatusObj struct {
+		AuthRequired bool `json:"auth_required"`
+	}
+	_ = json.Unmarshal(openBytes, &openStatusObj)
+	if openStatusObj.AuthRequired {
+		t.Fatal("expected auth_required=false when password is empty")
+	}
+	if _, err := openRouter.Dispatch(context.Background(), openSess, &rpc.Request{
+		Method: "fs.list",
+		Params: json.RawMessage(`{"path":"/"}`),
+	}); err != nil {
+		t.Fatalf("expected unauthenticated fs.list to succeed when password is empty: %v", err)
+	}
+
+	// 6. Verify examples/file-browser packs cleanly as a self-contained static bundle.
 	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "file-browser")); err != nil {
 		t.Fatalf("PackDir examples/file-browser failed: %v", err)
 	}

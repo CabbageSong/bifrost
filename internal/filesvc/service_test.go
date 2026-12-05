@@ -114,6 +114,48 @@ func TestFileServiceListPreviewAndTraversalProtection(t *testing.T) {
 	if thumbCfg.Width != 240 || thumbCfg.Height != 120 {
 		t.Fatalf("expected thumbnail 240x120, got %dx%d", thumbCfg.Width, thumbCfg.Height)
 	}
+
+	// 4. Symlink inside root named "alias.png -> photo.png" (or target without ext) must preview consistently.
+	if err := os.WriteFile(filepath.Join(shareDir, "raw_img_blob"), pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(filepath.Join(shareDir, "raw_img_blob"), filepath.Join(shareDir, "alias.png"))
+	aliasResp, err := router.Dispatch(context.Background(), nil, &rpc.Request{
+		Method: "fs.preview",
+		Params: json.RawMessage(`{"path":"/alias.png"}`),
+	})
+	if err != nil || !aliasResp.IsBinary {
+		t.Fatalf("fs.preview on valid internal symlink failed: err=%v", err)
+	}
+
+	// 5. .webp exceeding MaxRawPreviewBytes must be rejected with FILE_TOO_LARGE.
+	svc.MaxRawPreviewBytes = 128
+	if err := os.WriteFile(filepath.Join(shareDir, "big.webp"), bytes.Repeat([]byte("W"), 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, webpErr := router.Dispatch(context.Background(), nil, &rpc.Request{
+		Method: "fs.preview",
+		Params: json.RawMessage(`{"path":"/big.webp"}`),
+	})
+	var rpcErr *rpc.Error
+	if !errors.As(webpErr, &rpcErr) || rpcErr.Code != ErrCodeTooLarge {
+		t.Fatalf("expected FILE_TOO_LARGE on oversized webp, got %v", webpErr)
+	}
+
+	// 6. Image exceeding 4096x4096 dimension cap (decompression bomb) must be rejected without full decode.
+	bombImg := image.NewGray(image.Rect(0, 0, 5000, 5000))
+	var bombBuf bytes.Buffer
+	_ = png.Encode(&bombBuf, bombImg)
+	if err := os.WriteFile(filepath.Join(shareDir, "bomb.png"), bombBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, bombErr := router.Dispatch(context.Background(), nil, &rpc.Request{
+		Method: "fs.preview",
+		Params: json.RawMessage(`{"path":"/bomb.png"}`),
+	})
+	if !errors.As(bombErr, &rpcErr) || rpcErr.Code != ErrCodeNotSupported {
+		t.Fatalf("expected UNSUPPORTED_MEDIA for 5000x5000 bomb image, got %v", bombErr)
+	}
 }
 
 func TestFileServiceEndToEndDownloadOverWebRTC(t *testing.T) {

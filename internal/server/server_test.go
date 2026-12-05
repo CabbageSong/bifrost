@@ -665,18 +665,38 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		t.Fatal("expected token refill after 1s")
 	}
 
+	trusted := defaultTrustedProxies()
 	reqSpoof, _ := http.NewRequest(http.MethodGet, "http://example.com/_p2p/signal", nil)
 	reqSpoof.RemoteAddr = "10.0.0.2:12345"
 	reqSpoof.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.77")
-	if got := extractClientIP(reqSpoof, true); got != "198.51.100.77" {
+	if got := extractClientIP(reqSpoof, true, trusted); got != "198.51.100.77" {
 		t.Fatalf("expected rightmost XFF IP 198.51.100.77, got %q", got)
 	}
 	reqSpoof.Header.Set("X-Real-IP", "192.0.2.55")
-	if got := extractClientIP(reqSpoof, true); got != "192.0.2.55" {
+	if got := extractClientIP(reqSpoof, true, trusted); got != "192.0.2.55" {
 		t.Fatalf("expected X-Real-IP 192.0.2.55 to take precedence, got %q", got)
 	}
-	if got := extractClientIP(reqSpoof, false); got != "10.0.0.2" {
+	if got := extractClientIP(reqSpoof, false, trusted); got != "10.0.0.2" {
 		t.Fatalf("expected RemoteAddr when trustProxy=false, got %q", got)
+	}
+	// Untrusted public RemoteAddr must NOT be allowed to spoof X-Real-IP / X-Forwarded-For even with trustProxy=true.
+	reqPublicSpoof, _ := http.NewRequest(http.MethodGet, "http://example.com/_p2p/signal", nil)
+	reqPublicSpoof.RemoteAddr = "203.0.113.99:4444"
+	reqPublicSpoof.Header.Set("X-Real-IP", "127.0.0.1")
+	reqPublicSpoof.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := extractClientIP(reqPublicSpoof, true, trusted); got != "203.0.113.99" {
+		t.Fatalf("expected untrusted RemoteAddr 203.0.113.99, got %q", got)
+	}
+
+	// Verify O(1) LRU eviction inside IPRateLimiter when maxIPs capacity is saturated.
+	smallLimiter := NewIPRateLimiter(1, 1)
+	smallLimiter.maxIPs = 2
+	smallLimiter.Allow("1.1.1.1", now)
+	smallLimiter.Allow("2.2.2.2", now.Add(time.Millisecond))
+	smallLimiter.Allow("1.1.1.1", now.Add(2*time.Millisecond)) // refreshes 1.1.1.1 to MRU; 2.2.2.2 becomes LRU
+	smallLimiter.Allow("3.3.3.3", now.Add(3*time.Millisecond)) // must evict 2.2.2.2
+	if len(smallLimiter.buckets) != 2 || smallLimiter.buckets["2.2.2.2"] != nil {
+		t.Fatalf("expected LRU bucket 2.2.2.2 evicted, got %+v", smallLimiter.buckets)
 	}
 
 	// 2. Test HTTP 429 rate limiting, Prometheus /_p2p/metrics auth, and automatic bundle LRU GC.
@@ -809,5 +829,35 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		if !strings.Contains(bodyStr, expectedMetric) {
 			t.Fatalf("metrics output missing %q:\n%s", expectedMetric, bodyStr)
 		}
+	}
+
+	// 3. HEAD requests on /_p2p/health and /_p2p/metrics succeed with empty body,
+	// and metrics without -metrics-token rejects non-loopback clients (403) while allowing loopback.
+	noTokSrv := New(Config{
+		BaseDomain:       "example.com",
+		DisableRateLimit: true,
+		Logger:           log.New(io.Discard, "", 0),
+	}, rooms, store)
+	recHead := httptest.NewRecorder()
+	reqHeadHealth, _ := http.NewRequest(http.MethodHead, "/_p2p/health", nil)
+	noTokSrv.ServeHTTP(recHead, reqHeadHealth)
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /_p2p/health got code=%d bodyLen=%d", recHead.Code, recHead.Body.Len())
+	}
+
+	recRemote := httptest.NewRecorder()
+	reqRemoteMetrics, _ := http.NewRequest(http.MethodGet, "/_p2p/metrics", nil)
+	reqRemoteMetrics.RemoteAddr = "203.0.113.50:5555"
+	noTokSrv.ServeHTTP(recRemote, reqRemoteMetrics)
+	if recRemote.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback metrics without token, got %d", recRemote.Code)
+	}
+
+	recLoopbackHead := httptest.NewRecorder()
+	reqLoopHead, _ := http.NewRequest(http.MethodHead, "/_p2p/metrics", nil)
+	reqLoopHead.RemoteAddr = "127.0.0.1:5555"
+	noTokSrv.ServeHTTP(recLoopbackHead, reqLoopHead)
+	if recLoopbackHead.Code != http.StatusOK || recLoopbackHead.Body.Len() != 0 {
+		t.Fatalf("HEAD loopback /_p2p/metrics got code=%d bodyLen=%d", recLoopbackHead.Code, recLoopbackHead.Body.Len())
 	}
 }

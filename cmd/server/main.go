@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,8 +28,9 @@ func main() {
 		cacheMaxMB   = flag.Int64("cache-max-mb", 2048, "max bundle cache disk usage in MiB before LRU GC (0 to disable)")
 		rateLimit    = flag.Float64("rate-limit", 20, "per-IP signaling/upload rate limit in requests/sec (<=0 to disable)")
 		rateBurst    = flag.Int("rate-burst", 60, "per-IP signaling/upload burst size")
-		trustProxy   = flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP headers from reverse proxy")
-		metricsToken = flag.String("metrics-token", "", "optional Bearer token required for GET /_p2p/metrics")
+		trustProxy     = flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP headers from reverse proxy")
+		trustedProxies = flag.String("trusted-proxies", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", "comma-separated trusted reverse proxy IPs/CIDRs when -trust-proxy is enabled")
+		metricsToken   = flag.String("metrics-token", "", "optional Bearer token required for GET /_p2p/metrics")
 		stunList     = flag.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs")
 		tlsCert      = flag.String("tls-cert", "", "optional TLS certificate PEM path (wildcard cert)")
 		tlsKey       = flag.String("tls-key", "", "optional TLS private key PEM path")
@@ -59,8 +61,29 @@ func main() {
 	}
 
 	var cacheMaxBytes int64
+	if *cacheMaxMB < 0 {
+		logger.Fatalf("-cache-max-mb must be >= 0")
+	}
+	if *cacheMaxMB > math.MaxInt64>>20 {
+		logger.Fatalf("-cache-max-mb exceeds int64 byte capacity")
+	}
 	if *cacheMaxMB > 0 {
 		cacheMaxBytes = *cacheMaxMB << 20
+	}
+
+	var parsedTrustedCIDRs []string
+	for _, raw := range strings.Split(*trustedProxies, ",") {
+		if s := strings.TrimSpace(raw); s != "" {
+			parsedTrustedCIDRs = append(parsedTrustedCIDRs, s)
+		}
+	}
+	if *trustProxy {
+		if _, err := server.ParseTrustedProxies(parsedTrustedCIDRs); err != nil {
+			logger.Fatalf("invalid -trusted-proxies: %v", err)
+		}
+	}
+	if *metricsToken == "" {
+		logger.Printf("warning: -metrics-token not set; /_p2p/metrics is restricted to loopback addresses")
 	}
 
 	handler := server.New(server.Config{
@@ -70,6 +93,7 @@ func main() {
 		SignalBurst:       *rateBurst,
 		DisableRateLimit:  *rateLimit <= 0,
 		TrustProxyHeaders: *trustProxy,
+		TrustedProxyCIDRs: parsedTrustedCIDRs,
 		CacheMaxBytes:     cacheMaxBytes,
 		MetricsToken:      *metricsToken,
 		Logger:            logger,

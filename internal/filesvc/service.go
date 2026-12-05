@@ -9,6 +9,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"mime"
 	"os"
 	"path"
@@ -27,8 +28,9 @@ const (
 	ErrCodeNotSupported = "UNSUPPORTED_MEDIA"
 
 	DefaultMaxPreviewSourceBytes int64 = 10 << 20 // 10 MiB max source image decoded for thumbnail
-	DefaultMaxRawPreviewBytes    int64 = 2 << 20  // 2 MiB max raw passthrough for webp/svg
+	DefaultMaxRawPreviewBytes    int64 = 2 << 20  // 2 MiB max raw passthrough for webp
 	DefaultThumbnailMaxDim             = 240
+	DefaultMaxConcurrentPreviews       = 4
 )
 
 // Entry describes a single file or directory returned by fs.list.
@@ -46,6 +48,7 @@ type Entry struct {
 // and streaming file downloads rooted at a specific Host directory.
 type Service struct {
 	rootReal              string
+	previewSem            chan struct{}
 	MaxPreviewSourceBytes int64
 	MaxRawPreviewBytes    int64
 	ThumbnailMaxDim       int
@@ -74,6 +77,7 @@ func New(rootDir string) (*Service, error) {
 
 	return &Service{
 		rootReal:              realRoot,
+		previewSem:            make(chan struct{}, DefaultMaxConcurrentPreviews),
 		MaxPreviewSourceBytes: DefaultMaxPreviewSourceBytes,
 		MaxRawPreviewBytes:    DefaultMaxRawPreviewBytes,
 		ThumbnailMaxDim:       DefaultThumbnailMaxDim,
@@ -93,7 +97,10 @@ func (s *Service) resolveSafe(virtualPath string) (realPath string, cleanVirtual
 	if strings.ContainsRune(virtualPath, '\x00') {
 		return "", "", nil, rpc.NewError(ErrCodeForbidden, "invalid path")
 	}
-	cleanVirtual = path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(virtualPath), "\\", "/"))
+	if virtualPath == "" {
+		virtualPath = "/"
+	}
+	cleanVirtual = path.Clean("/" + virtualPath)
 	rel := strings.TrimPrefix(cleanVirtual, "/")
 
 	candidate := filepath.Join(s.rootReal, filepath.FromSlash(rel))
@@ -203,7 +210,7 @@ func (s *Service) handleList(_ context.Context, _ *rpc.Session, req *rpc.Request
 	}), nil
 }
 
-func (s *Service) handlePreview(_ context.Context, _ *rpc.Session, req *rpc.Request) (rpc.Response, error) {
+func (s *Service) handlePreview(ctx context.Context, _ *rpc.Session, req *rpc.Request) (rpc.Response, error) {
 	var p struct {
 		Path string `json:"path"`
 	}
@@ -211,30 +218,14 @@ func (s *Service) handlePreview(_ context.Context, _ *rpc.Session, req *rpc.Requ
 		return rpc.Response{}, err
 	}
 
-	filePath, _, st, err := s.resolveSafe(p.Path)
+	filePath, cleanVirtual, _, err := s.resolveSafe(p.Path)
 	if err != nil {
 		return rpc.Response{}, err
 	}
-	if !st.Mode().IsRegular() {
-		return rpc.Response{}, rpc.NewError(rpc.ErrCodeBadRequest, "not a regular file")
-	}
-	if !isPreviewableExt(st.Name()) {
-		return rpc.Response{}, rpc.NewError(ErrCodeNotSupported, "file type does not support thumbnail preview")
-	}
-	if st.Size() > s.MaxPreviewSourceBytes {
-		return rpc.Response{}, rpc.NewError(ErrCodeTooLarge, "image exceeds preview size limit; use streaming download")
-	}
 
-	ext := strings.ToLower(filepath.Ext(st.Name()))
-	if ext == ".webp" {
-		if st.Size() > s.MaxRawPreviewBytes {
-			return rpc.Response{}, rpc.NewError(ErrCodeTooLarge, "webp exceeds inline preview size limit")
-		}
-		raw, readErr := os.ReadFile(filePath)
-		if readErr != nil {
-			return rpc.Response{}, rpc.NewError(rpc.ErrCodeInternal, "failed to read image")
-		}
-		return rpc.BinaryResponse(raw), nil
+	virtualName := path.Base(cleanVirtual)
+	if !isPreviewableExt(virtualName) {
+		return rpc.Response{}, rpc.NewError(ErrCodeNotSupported, "file type does not support thumbnail preview")
 	}
 
 	f, openErr := os.Open(filePath)
@@ -243,8 +234,31 @@ func (s *Service) handlePreview(_ context.Context, _ *rpc.Session, req *rpc.Requ
 	}
 	defer f.Close()
 
+	st, statErr := f.Stat()
+	if statErr != nil || !st.Mode().IsRegular() {
+		return rpc.Response{}, rpc.NewError(rpc.ErrCodeBadRequest, "not a regular file")
+	}
+	if st.Size() > s.MaxPreviewSourceBytes {
+		return rpc.Response{}, rpc.NewError(ErrCodeTooLarge, "image exceeds preview size limit; use streaming download")
+	}
+
+	ext := strings.ToLower(path.Ext(virtualName))
+	if ext == ".webp" {
+		if st.Size() > s.MaxRawPreviewBytes {
+			return rpc.Response{}, rpc.NewError(ErrCodeTooLarge, "webp exceeds inline preview size limit")
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(f, s.MaxRawPreviewBytes+1))
+		if readErr != nil {
+			return rpc.Response{}, rpc.NewError(rpc.ErrCodeInternal, "failed to read image")
+		}
+		if int64(len(raw)) > s.MaxRawPreviewBytes {
+			return rpc.Response{}, rpc.NewError(ErrCodeTooLarge, "webp exceeds inline preview size limit")
+		}
+		return rpc.BinaryResponse(raw), nil
+	}
+
 	// Check image dimensions before full decode to guard against decompression bombs.
-	cfg, _, cfgErr := image.DecodeConfig(f)
+	cfg, _, cfgErr := image.DecodeConfig(io.LimitReader(f, s.MaxPreviewSourceBytes))
 	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
 		cfg.Width > 4096 || cfg.Height > 4096 ||
 		int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
@@ -254,7 +268,16 @@ func (s *Service) handlePreview(_ context.Context, _ *rpc.Session, req *rpc.Requ
 		return rpc.Response{}, rpc.NewError(rpc.ErrCodeInternal, "seek failed")
 	}
 
-	srcImg, _, decErr := image.Decode(f)
+	if s.previewSem != nil {
+		select {
+		case s.previewSem <- struct{}{}:
+			defer func() { <-s.previewSem }()
+		case <-ctx.Done():
+			return rpc.Response{}, rpc.NewError(rpc.ErrCodeInternal, "preview cancelled")
+		}
+	}
+
+	srcImg, _, decErr := image.Decode(io.LimitReader(f, s.MaxPreviewSourceBytes))
 	if decErr != nil {
 		return rpc.Response{}, rpc.NewError(ErrCodeNotSupported, "failed to decode image")
 	}

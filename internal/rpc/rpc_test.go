@@ -146,6 +146,10 @@ func TestSessionMultiplexingAuthMiddlewareBinaryAndPush(t *testing.T) {
 		panic("unexpected handler crash")
 	})
 
+	router.Handle("blob.oversized", func(_ context.Context, _ *Session, _ *Request) (Response, error) {
+		return BinaryResponse(make([]byte, DefaultMaxMessageBytes+64)), nil
+	})
+
 	// Wire two in-memory sessions directly across simulated ordered frame queues.
 	var hostSess, clientSess *Session
 	c2h := make(chan []byte, 256)
@@ -262,5 +266,11 @@ func TestSessionMultiplexingAuthMiddlewareBinaryAndPush(t *testing.T) {
 	err = clientSess.Call(ctx, "boom.panic", map[string]string{"token": loginRes.Token}, nil)
 	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeInternal || rpcErr.Message != "internal server error" {
 		t.Fatalf("expected sanitized INTERNAL_ERROR on handler panic, got %v", err)
+	}
+
+	// 8. Oversized response (> MaxMessageBytes) returns RESPONSE_TOO_LARGE instead of hanging caller.
+	_, err = clientSess.CallBinary(ctx, "blob.oversized", map[string]string{"token": loginRes.Token})
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeResponseTooLarge {
+		t.Fatalf("expected RESPONSE_TOO_LARGE, got %v", err)
 	}
 }

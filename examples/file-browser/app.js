@@ -89,13 +89,26 @@ client.on('statechange', (state) => {
     connBadge.textContent = '正在建立纯 P2P 连接...';
   } else if (state === 'connected') {
     connBadge.textContent = `纯 P2P 已连通 (${client.roomId})`;
+    refreshBtn.disabled = false;
+    loginBtn.disabled = false;
   } else if (state === 'failed') {
     connBadge.textContent = 'P2P 建联失败';
+    refreshBtn.disabled = true;
+    loginBtn.disabled = true;
     showError('纯 P2P WebRTC 建联失败：当前网络环境可能处于对称型 NAT 下或阻止了 UDP 通信。');
   } else {
     connBadge.textContent = '连接已断开';
+    refreshBtn.disabled = true;
+    loginBtn.disabled = true;
   }
 });
+
+function handleAuthExpired() {
+  authToken = '';
+  browserPanel.classList.add('hidden');
+  loginPanel.classList.remove('hidden');
+  showError('会话鉴权已失效或需要登录，请重新输入口令。');
+}
 
 function renderBreadcrumbs(dirPath) {
   breadcrumbsEl.textContent = '';
@@ -135,8 +148,7 @@ async function loadDirectory(dirPath) {
     browserPanel.classList.remove('hidden');
   } catch (err) {
     if (err.code === 'UNAUTHORIZED') {
-      browserPanel.classList.add('hidden');
-      loginPanel.classList.remove('hidden');
+      handleAuthExpired();
       return;
     }
     showError(`加载目录失败 [${err.code || 'ERROR'}]: ${err.message}`);
@@ -217,6 +229,10 @@ async function previewImage(entry) {
     previewImg.src = currentPreviewUrl;
     previewModal.classList.remove('hidden');
   } catch (err) {
+    if (err.code === 'UNAUTHORIZED') {
+      handleAuthExpired();
+      return;
+    }
     showError(`预览失败 [${err.code || 'ERROR'}]: ${err.message}`);
   }
 }
@@ -254,7 +270,9 @@ async function startStreamingDownload(entry) {
       },
     });
   } catch (err) {
-    if (err.code === 'ERR_UNSUPPORTED_BROWSER') {
+    if (err.code === 'UNAUTHORIZED') {
+      handleAuthExpired();
+    } else if (err.code === 'ERR_UNSUPPORTED_BROWSER') {
       showError('大文件防 OOM 流式下载仅支持 Chromium 内核浏览器（Chrome / Edge），不支持降级方案。');
     } else if (err.name !== 'AbortError' && err.code !== 'ERR_STREAM_ABORTED') {
       showError(`下载失败 [${err.code || 'ERROR'}]: ${err.message}`);
@@ -300,7 +318,9 @@ async function bootstrap() {
       await loadDirectory('/');
     }
   } catch (err) {
-    showError(`初始化连接失败 [${err.code || 'ERROR'}]: ${err.message}`);
+    if (err.code !== 'ERR_ICE_FAILED') {
+      showError(`初始化连接失败 [${err.code || 'ERROR'}]: ${err.message}`);
+    }
   }
 }
 

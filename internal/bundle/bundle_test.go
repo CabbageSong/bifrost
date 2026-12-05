@@ -235,4 +235,17 @@ func TestStoreLRUPruneAndTempCleanup(t *testing.T) {
 	if !store.Has(sha1) {
 		t.Fatalf("expected recently-used sha1 to be preserved")
 	}
+
+	// Verify PruneWithPinCheck skips entries that become dynamically pinned or refreshed mid-prune.
+	sha4 := makeBundle("D", 1000)
+	_ = os.Chtimes(filepath.Join(cacheDir, sha4), base, base)
+	removedDyn, _, err := store.PruneWithPinCheck(500, func(sha string) bool {
+		return sha == sha4 || sha == sha1 || sha == sha2
+	})
+	if err != nil {
+		t.Fatalf("PruneWithPinCheck failed: %v", err)
+	}
+	if removedDyn != 0 || !store.Has(sha4) {
+		t.Fatalf("expected dynamically pinned sha4 to survive PruneWithPinCheck, removed=%d", removedDyn)
+	}
 }

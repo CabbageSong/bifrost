@@ -14,6 +14,7 @@ const (
 	maxConcurrentMultiFrameSends = 16
 	asyncQueueSize               = 64
 	ErrCodeTooManyRequests       = "TOO_MANY_REQUESTS"
+	ErrCodeResponseTooLarge      = "RESPONSE_TOO_LARGE"
 )
 
 var ErrSessionClosed = errors.New("rpc session closed")
@@ -302,7 +303,9 @@ func (s *Session) handleIncomingRequest(msg *Message) {
 		}
 
 		if resp.IsBinary {
-			_ = s.sendLogical(FrameResp, true, msg.RequestID, resp.Binary)
+			if sendErr := s.sendLogical(FrameResp, true, msg.RequestID, resp.Binary); errors.Is(sendErr, ErrMessageTooLarge) {
+				_ = s.sendError(msg.RequestID, NewError(ErrCodeResponseTooLarge, "response exceeds maximum RPC message size"))
+			}
 			return
 		}
 		encoded, marshalErr := json.Marshal(resp.Data)
@@ -310,7 +313,9 @@ func (s *Session) handleIncomingRequest(msg *Message) {
 			_ = s.sendError(msg.RequestID, fmt.Errorf("encode response: %w", marshalErr))
 			return
 		}
-		_ = s.sendLogical(FrameResp, false, msg.RequestID, encoded)
+		if sendErr := s.sendLogical(FrameResp, false, msg.RequestID, encoded); errors.Is(sendErr, ErrMessageTooLarge) {
+			_ = s.sendError(msg.RequestID, NewError(ErrCodeResponseTooLarge, "response exceeds maximum RPC message size"))
+		}
 	}()
 }
 

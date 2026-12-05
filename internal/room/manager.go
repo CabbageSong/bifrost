@@ -471,6 +471,34 @@ func (m *Manager) ActiveBundleSHAs() map[string]struct{} {
 	return keep
 }
 
+// IsBundleActive reports whether sha is currently referenced by any online room,
+// claimed host registration, or unexpired pending upload.
+func (m *Manager) IsBundleActive(sha string) bool {
+	if sha == "" {
+		return false
+	}
+	now := time.Now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for _, r := range m.onlineRooms {
+		if r.BundleSHA256 == sha {
+			return true
+		}
+	}
+	for _, s := range m.claimedBundles {
+		if s == sha {
+			return true
+		}
+	}
+	for _, p := range m.uploadTokens {
+		if p.BundleSHA256 == sha && now.Before(p.ExpiresAt) {
+			return true
+		}
+	}
+	return false
+}
+
 // CloseAll closes all active and claimed WebSocket connections during server shutdown.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
