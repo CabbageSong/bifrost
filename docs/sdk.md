@@ -6,6 +6,44 @@
 
 所有信令消息均采用 UTF-8 JSON 格式经由 WebSocket 传输。
 
+### 1.0 管理员动态房间管理通道
+
+Server 启动时通过 `-admin-pubkey` 指定 P-256 管理员公钥，所有管理接口均强制校验管理员私钥签名（含 `±60s` 时间窗与防重放）。
+
+**管理员绑定 / 更新 Room：`POST /_p2p/admin/rooms`**
+```json
+{
+  "room_id": "demo",
+  "host_id": "<compressed P-256 public key hex>",
+  "mode": "p2p",
+  "timestamp": 1733200000,
+  "signature": "<ECDSA ASN.1/DER signature unpadded base64url>"
+}
+```
+`mode` 为可选约束字段：`""`（不限制，兼容 `p2p` 与 `static`）、`"p2p"` 或 `"static"`。
+签名原文固定为：`"admin-bind|" + room_id + "|" + host_id + "|" + mode + "|" + strconv.FormatInt(timestamp, 10)`，使用 SHA-256 摘要与管理员 P-256 私钥签名。
+
+**管理员解绑 Room：`POST /_p2p/admin/rooms/unbind`**
+```json
+{
+  "room_id": "demo",
+  "timestamp": 1733200000,
+  "signature": "<ECDSA ASN.1/DER signature unpadded base64url>"
+}
+```
+签名原文固定为：`"admin-unbind|" + room_id + "|" + strconv.FormatInt(timestamp, 10)`。
+
+**管理员查询已绑定 Room 列表：`POST /_p2p/admin/rooms/list`**
+```json
+{
+  "timestamp": 1733200000,
+  "signature": "<ECDSA ASN.1/DER signature unpadded base64url>"
+}
+```
+签名原文固定为：`"admin-list|" + strconv.FormatInt(timestamp, 10)`；验签通过后返回 `{"rooms": [{"room_id", "host_id", "mode", "status", "clients", "bundle_sha256", "updated_at"}]}`。
+
+常见错误码包括：`INVALID_MESSAGE`、`INVALID_SIGNATURE`、`TIMESTAMP_EXPIRED`、`REPLAY_DETECTED`、`HOST_CONFLICT`（`409`）、`ROOM_NOT_FOUND`（`404`）。
+
 ### 1.1 Host 注册通道（`WSS /_p2p/host/register`）
 
 **Host → Server：`register`**
@@ -56,7 +94,7 @@ Host 随后通过 `POST /_p2p/host/bundle`（请求头携带 `X-Upload-Token: <u
 
 Client 访问子域名 `https://{room_id}.example.com` 后，连接同域 `wss://{room_id}.example.com/_p2p/signal`。
 
-若目标房间为纯静态无 P2P 模式（`mode: "static"` 或 `static_dir`），Server 将直接返回 `error` 消息（`"code": "P2P_DISABLED"`）并关闭连接；若房间未绑定则返回 `ROOM_NOT_FOUND`，若 P2P Host 当前离线则返回 `ROOM_OFFLINE`。
+若目标房间为纯静态无 P2P 模式（`mode: "static"`），Server 将直接返回 `error` 消息（`"code": "P2P_DISABLED"`）并关闭连接；若房间未绑定则返回 `ROOM_NOT_FOUND`，若 P2P Host 当前离线则返回 `ROOM_OFFLINE`。
 
 **Server → Client：`ready`**
 ```json

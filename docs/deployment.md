@@ -1,6 +1,6 @@
 # 生产部署与运维指引
 
-本文档介绍 `p2p-web` 在公网环境下的生产部署方案，涵盖通配符 TLS 证书配置、反向代理透传要求、缓存与限流调优以及 Prometheus 监控接入。
+本文档介绍 `p2p-web` 在公网环境下的生产部署方案，涵盖通配符 TLS 证书配置、反向代理透传要求、动态 Room 管理员注册以及缓存与限流调优。
 
 ---
 
@@ -16,15 +16,18 @@
    * 启动 Server 时可直接挂载证书（或前置 Nginx / Caddy 终结 TLS）：
 
 ```bash
-./server \
+# 1. 先生成管理员密钥对并记录输出的 66 位压缩公钥 (-admin-pubkey)
+./host keygen -out /etc/p2p-web/admin.key
+
+# 2. 启动公网服务端 bifrost_server（无需静态 rooms.json）
+./bifrost_server \
   -listen :443 \
   -base-domain example.com \
-  -rooms /etc/p2p-web/rooms.json \
+  -admin-pubkey "<ADMIN_PUBKEY_HEX>" \
   -cache-dir /var/lib/p2p-web/bundles \
   -cache-max-mb 2048 \
   -rate-limit 20 \
   -rate-burst 60 \
-  -metrics-token "change-me-strong-token" \
   -tls-cert /etc/letsencrypt/live/example.com/fullchain.pem \
   -tls-key /etc/letsencrypt/live/example.com/privkey.pem
 ```
@@ -105,12 +108,15 @@ Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须*
 ./host keygen -out /etc/p2p-web/host.key
 ```
 
-2. 将输出的 `host_id` 写入公网 Server 的 `rooms.json`：
+2. 管理员使用管理员私钥动态绑定 `files` 房间到该 `host_id`（也可在 `admin-portal` 网页中完成签名提交）：
 
-```json
-{
-  "files": "<host_id>"
-}
+```bash
+./host bind \
+  -admin-key /etc/p2p-web/admin.key \
+  -server https://signal.example.com \
+  -room files \
+  -host-id "<host_id>" \
+  -mode p2p
 ```
 
 3. 启动 Host（挂载 `examples/file-browser` 前端并共享只读目录，启用口令鉴权）：
@@ -129,56 +135,33 @@ Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须*
 
 ### 3.2 纯本地静态 Room（无 P2P、无需后台保活）
 
-若某个应用仅需静态网页分发并在浏览器本地完成计算（不需要 WebRTC DataChannel 与后台常驻 Host），支持两种配置方式：
+若某个应用仅需静态网页分发并在浏览器本地完成计算（不需要 WebRTC DataChannel 与后台常驻 Host），先由管理员使用 `static` 模式（或空 `mode`）动态绑定 `room_id ↔ host_id`：
 
-* **方式 A：远程一次性发布（推荐，复用 P-256 签名与 CAS 缓存）**
-  在 `rooms.json` 中显式限定或允许 `static` 模式（省略 `"mode"` 时同时兼容 `p2p`/`static`）：
+```bash
+./host bind \
+  -admin-key /etc/p2p-web/admin.key \
+  -server https://signal.example.com \
+  -room local \
+  -host-id "<host_id>" \
+  -mode static
+```
 
-  ```json
-  {
-    "local": { "host_id": "<host_id>", "mode": "static" }
-  }
-  ```
+然后执行一次性发布命令，校验上传并激活后即退出 `0`，Server 会将绑定持久化到 `{cache_dir}/rooms_bindings.json`、将静态房间状态持久化到 `{cache_dir}/static_rooms.json` 并保护对应包不被 LRU GC 淘汰：
 
-  然后执行一次性发布命令，校验上传并激活后即退出 `0`，Server 会将状态持久化到 `{cache_dir}/static_rooms.json` 并保护对应包不被 LRU GC 淘汰：
-
-  ```bash
-  ./host publish \
-    -key /etc/p2p-web/local.key \
-    -server https://signal.example.com \
-    -web-dir ./examples/static-local
-  ```
-
-* **方式 B：Server 本机目录直挂（`static_dir`）**
-  若静态目录位于 Server 本机，可直接在 `rooms.json` 指向目录（无需 `host_id` 与信令连接）：
-
-  ```json
-  {
-    "docs": { "static_dir": "/var/www/docs" }
-  }
-  ```
+```bash
+./host publish \
+  -key /etc/p2p-web/local.key \
+  -server https://signal.example.com \
+  -web-dir ./examples/static-local
+```
 
 > **提示**：
-> - Server 对两种纯静态房间均会自动拒绝 `WSS /_p2p/signal` 握手（返回错误码 `P2P_DISABLED`），并保持正常的 SPA 路由回退与 Origin 隔离。
-> - 可直接发布 `./examples/admin-portal` 作为纯静态项目管理入口（支持同域 `/_p2p/health` 与 `/_p2p/metrics` 监控、`rooms.json` 校验生成、P-256 密钥生成及浏览器端签名直传发布）。
+> - Server 对纯静态房间会自动拒绝 `WSS /_p2p/signal` 握手（返回错误码 `P2P_DISABLED`），并保持正常的 SPA 路由回退与 Origin 隔离。
+> - 可将 `./examples/admin-portal` 绑定并发布到 `admin.example.com` 作为纯静态管理员控制台（支持加载管理员私钥后签名拉取已绑定 Room 列表、动态绑定/解绑 Room、P-256 密钥生成及浏览器端签名直传发布；未签名请求无法枚举任何房间）。
 
 ---
 
-## 4. 监控指标（Prometheus）与运维调优
+## 4. 缓存与连通性运维调优
 
-Server 在 `GET /_p2p/metrics` 暴露标准 Prometheus Text 格式指标；生产环境建议配置 `-metrics-token` 并在采集任务中携带 `Authorization: Bearer <token>`：
-
-| 指标名 | 类型 | 含义 |
-| :--- | :--- | :--- |
-| `p2pweb_bound_rooms` | gauge | `rooms.json` 配置的绑定房间总数 |
-| `p2pweb_online_rooms` | gauge | 当前在线的 P2P 房间数 |
-| `p2pweb_static_rooms` | gauge | 已持久化的静态模式房间及本地目录房间总数 |
-| `p2pweb_signaling_clients` | gauge | 当前正在进行 WebRTC 握手的信令客户端数 |
-| `p2pweb_http_static_requests_total` | counter | 静态资源与 SPA 请求总数 |
-| `p2pweb_host_registrations_total` | counter | 鉴权通过的 Host 注册次数 |
-| `p2pweb_bundle_uploads_total` | counter | 完成校验的静态前端包上传次数 |
-| `p2pweb_client_signals_total` | counter | 接入的客户端信令会话总数 |
-| `p2pweb_rate_limited_total` | counter | 被 IP 限流器拒绝的信令/上传请求数 |
-
-* **LRU 缓存 GC**：每次成功上传新包后，若缓存目录占用超过 `-cache-max-mb`（默认 `2048 MiB`），Server 会自动按最近访问时间淘汰最旧的非活跃包；当前在线房间及待上传房间引用的 SHA-256 会被严格保留。
+* **LRU 缓存 GC**：每次成功上传新包后，若缓存目录占用超过 `-cache-max-mb`（默认 `2048 MiB`），Server 会自动按最近访问时间淘汰最旧的非活跃包；当前在线房间、持久化静态房间及待上传房间引用的 SHA-256 会被严格保留。
 * **纯 P2P 连通性提示**：系统不部署任何 TURN 中继。若客户端位于对称型 NAT 或封禁 UDP 出站的企业内网下，`p2p-sdk.js` 会进入 `'failed'` 状态并向用户展示网络受限提示。

@@ -136,6 +136,29 @@ func TestSaveAndLoadPrivateKeyPEM(t *testing.T) {
 	if _, err := LoadPrivateKeyPEM(p384Path); err == nil {
 		t.Fatal("expected error loading P-384 key")
 	}
+
+	// ParsePublicKey supports both compressed hex and SPKI PEM, and rejects P-384 PEM.
+	spkiDER, err := x509.MarshalPKIXPublicKey(&orig.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spkiPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spkiDER}))
+	_, hexFromPEM, err := ParsePublicKey(spkiPEM)
+	if err != nil {
+		t.Fatalf("ParsePublicKey PEM failed: %v", err)
+	}
+	wantHex := EncodeHostID(&orig.PublicKey)
+	if hexFromPEM != wantHex {
+		t.Fatalf("ParsePublicKey PEM got %s, want %s", hexFromPEM, wantHex)
+	}
+	_, hexFromHex, err := ParsePublicKey("  " + wantHex + "\n")
+	if err != nil || hexFromHex != wantHex {
+		t.Fatalf("ParsePublicKey hex got (%q, %v), want %s", hexFromHex, err, wantHex)
+	}
+	p384PubDER, _ := x509.MarshalPKIXPublicKey(&p384Key.PublicKey)
+	if _, _, err := ParsePublicKey(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: p384PubDER}))); err == nil {
+		t.Fatal("expected error parsing P-384 public key PEM")
+	}
 }
 
 func TestReplayCacheRejectsDuplicateAndAllowsFreshSignature(t *testing.T) {
@@ -191,5 +214,68 @@ func TestReplayCacheRejectsDuplicateAndAllowsFreshSignature(t *testing.T) {
 		if err := smallRC.CheckAndRecord(hostID, sha, now.Unix(), s, now, DefaultMaxClockSkew); err != nil {
 			t.Fatalf("bounded cache insert %d failed: %v", i, err)
 		}
+	}
+}
+
+func TestAdminBindAndUnbindSignaturesAndReplay(t *testing.T) {
+	adminKey, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminPub := EncodeHostID(&adminKey.PublicKey)
+
+	hostKey, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := EncodeHostID(&hostKey.PublicKey)
+
+	now := time.Unix(1733200000, 0)
+	bindSig, err := SignAdminBind(adminKey, "Demo", hostID, "Static", now.Unix())
+	if err != nil {
+		t.Fatalf("SignAdminBind failed: %v", err)
+	}
+	if err := VerifyAdminBind(adminPub, "demo", hostID, "static", now.Unix(), bindSig, now.Add(10*time.Second), DefaultMaxClockSkew); err != nil {
+		t.Fatalf("VerifyAdminBind failed: %v", err)
+	}
+	if err := VerifyAdminBind(adminPub, "other", hostID, "static", now.Unix(), bindSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered room_id, got %v", err)
+	}
+	if err := VerifyAdminBind(adminPub, "demo", hostID, "p2p", now.Unix(), bindSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered mode, got %v", err)
+	}
+	if err := VerifyAdminBind(hostID, "demo", hostID, "static", now.Unix(), bindSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for non-admin key, got %v", err)
+	}
+
+	unbindSig, err := SignAdminUnbind(adminKey, "demo", now.Unix())
+	if err != nil {
+		t.Fatalf("SignAdminUnbind failed: %v", err)
+	}
+	if err := VerifyAdminUnbind(adminPub, "demo", now.Unix(), unbindSig, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("VerifyAdminUnbind failed: %v", err)
+	}
+	if err := VerifyAdminUnbind(adminPub, "other", now.Unix(), unbindSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered unbind room_id, got %v", err)
+	}
+
+	rc := NewReplayCache(16)
+	bindPayload := AdminBindPayload("demo", hostID, "static", now.Unix())
+	if err := rc.CheckAndRecordPayload(adminPub, "admin-bind", bindPayload, now.Unix(), bindSig, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("first CheckAndRecordPayload failed: %v", err)
+	}
+	if err := rc.CheckAndRecordPayload(adminPub, "admin-bind", bindPayload, now.Unix(), bindSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("expected ErrReplayDetected on admin bind replay, got %v", err)
+	}
+
+	listSig, err := SignAdminList(adminKey, now.Unix())
+	if err != nil {
+		t.Fatalf("SignAdminList failed: %v", err)
+	}
+	if err := VerifyAdminList(adminPub, now.Unix(), listSig, now, DefaultMaxClockSkew); err != nil {
+		t.Fatalf("VerifyAdminList failed: %v", err)
+	}
+	if err := VerifyAdminList(hostID, now.Unix(), listSig, now, DefaultMaxClockSkew); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for non-admin list sig, got %v", err)
 	}
 }

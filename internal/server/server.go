@@ -1,11 +1,10 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/p2p-web/p2p-web/internal/auth"
@@ -26,19 +24,24 @@ import (
 )
 
 const (
-	PathHealth       = "/_p2p/health"
-	PathMetrics      = "/_p2p/metrics"
-	PathHostRegister = "/_p2p/host/register"
-	PathHostBundle   = "/_p2p/host/bundle"
-	PathClientSignal = "/_p2p/signal"
+	PathHealth           = "/_p2p/health"
+	PathAdminRooms       = "/_p2p/admin/rooms"
+	PathAdminRoomsUnbind = "/_p2p/admin/rooms/unbind"
+	PathAdminRoomsList   = "/_p2p/admin/rooms/list"
+	PathHostRegister     = "/_p2p/host/register"
+	PathHostBundle       = "/_p2p/host/bundle"
+	PathClientSignal     = "/_p2p/signal"
 
 	DefaultSignalRatePerSec = 20.0
 	DefaultSignalBurst      = 60
+
+	maxAdminRequestBodyBytes = 16 * 1024
 )
 
 // Config configures the public signaling and static hosting server.
 type Config struct {
 	BaseDomain        string
+	AdminPubKey       string
 	ICEServers        []protocol.ICEServer
 	MaxAuthSkew       time.Duration
 	AuthTimeout       time.Duration
@@ -53,31 +56,21 @@ type Config struct {
 	TrustProxyHeaders bool
 	TrustedProxyCIDRs []string
 	CacheMaxBytes     int64
-	MetricsToken      string
 	Logger            *log.Logger
 }
 
-type serverMetrics struct {
-	staticRequestsTotal    atomic.Uint64
-	hostRegistrationsTotal atomic.Uint64
-	bundleUploadsTotal     atomic.Uint64
-	clientSignalsTotal     atomic.Uint64
-	rateLimitedTotal       atomic.Uint64
-}
-
-// Server handles wildcard-subdomain static hosting, host registration, and WebRTC signaling relay.
+// Server handles wildcard-subdomain static hosting, admin room binding, host registration, and WebRTC signaling relay.
 type Server struct {
 	cfg            Config
+	adminPubKeyHex string
 	rooms          *room.Manager
 	store          *bundle.Store
 	replays        *auth.ReplayCache
 	limiter        *IPRateLimiter
-	metricsLimiter *IPRateLimiter
 	trustedProxies []*net.IPNet
 	pruneMu        sync.Mutex
 	pruneRunning   bool
 	prunePending   bool
-	metrics        serverMetrics
 	log            *log.Logger
 }
 
@@ -105,7 +98,7 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = 5 * time.Second
 	}
-	var limiter, metricsLimiter *IPRateLimiter
+	var limiter *IPRateLimiter
 	if !cfg.DisableRateLimit {
 		rate := cfg.SignalRatePerSec
 		if rate <= 0 {
@@ -116,11 +109,19 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 			burst = DefaultSignalBurst
 		}
 		limiter = NewIPRateLimiter(rate, burst)
-		metricsLimiter = NewIPRateLimiter(10, 20)
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.New(os.Stdout, "[server] ", log.LstdFlags)
+	}
+	var adminPubKeyHex string
+	if strings.TrimSpace(cfg.AdminPubKey) != "" {
+		_, parsedHex, err := auth.ParsePublicKey(cfg.AdminPubKey)
+		if err != nil {
+			logger.Printf("warning: invalid AdminPubKey (%v); admin endpoints disabled", err)
+		} else {
+			adminPubKeyHex = parsedHex
+		}
 	}
 	trusted := defaultTrustedProxies()
 	if len(cfg.TrustedProxyCIDRs) > 0 {
@@ -133,11 +134,11 @@ func New(cfg Config, rooms *room.Manager, store *bundle.Store) *Server {
 	}
 	return &Server{
 		cfg:            cfg,
+		adminPubKeyHex: adminPubKeyHex,
 		rooms:          rooms,
 		store:          store,
 		replays:        auth.NewReplayCache(0),
 		limiter:        limiter,
-		metricsLimiter: metricsLimiter,
 		trustedProxies: trusted,
 		log:            logger,
 	}
@@ -151,7 +152,7 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// ServeHTTP dispatches system endpoints, client signaling, and subdomain static/SPA files.
+// ServeHTTP dispatches system endpoints, admin room binding APIs, client signaling, and subdomain static/SPA files.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := path.Clean("/" + r.URL.Path)
 
@@ -159,11 +160,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathHealth:
 		s.handleHealth(w, r)
 		return
-	case PathMetrics:
-		if !s.allowRateWith(s.metricsLimiter, w, r) {
-			return
-		}
-		s.handleMetrics(w, r)
+	case PathAdminRooms:
+		s.handleAdminRoomBind(w, r)
+		return
+	case PathAdminRoomsUnbind:
+		s.handleAdminRoomUnbind(w, r)
+		return
+	case PathAdminRoomsList:
+		s.handleAdminRoomList(w, r)
 		return
 	case PathHostRegister:
 		if !s.allowRate(w, r) {
@@ -172,9 +176,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHostRegister(w, r)
 		return
 	case PathHostBundle:
-		if !s.allowRate(w, r) {
-			return
-		}
 		s.handleHostBundleUpload(w, r)
 		return
 	}
@@ -202,23 +203,194 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allowRate(w http.ResponseWriter, r *http.Request) bool {
-	return s.allowRateWith(s.limiter, w, r)
-}
-
-func (s *Server) allowRateWith(limiter *IPRateLimiter, w http.ResponseWriter, r *http.Request) bool {
-	if limiter == nil {
+	if s.limiter == nil {
 		return true
 	}
 	ip := extractClientIP(r, s.cfg.TrustProxyHeaders, s.trustedProxies)
-	if !limiter.Allow(ip, time.Now()) {
-		s.metrics.rateLimitedTotal.Add(1)
+	if !s.limiter.Allow(ip, time.Now()) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return false
 	}
 	return true
 }
 
+func handleCORS(w http.ResponseWriter, r *http.Request, allowMethods, allowHeaders string) bool {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", allowMethods)
+	if allowHeaders != "" {
+		w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
+	}
+	w.Header().Set("Access-Control-Max-Age", "600")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeAdminError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, protocol.AdminErrorResponse{
+		Code:    code,
+		Message: msg,
+	})
+}
+
+func (s *Server) prepareAdminRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if handleCORS(w, r, "POST, OPTIONS", "Content-Type") {
+		return false
+	}
+	if r.Method != http.MethodPost {
+		writeAdminError(w, http.StatusMethodNotAllowed, protocol.ErrCodeInvalidMessage, "method not allowed")
+		return false
+	}
+	if !s.allowRate(w, r) {
+		return false
+	}
+	if s.adminPubKeyHex == "" || s.rooms == nil {
+		writeAdminError(w, http.StatusServiceUnavailable, protocol.ErrCodeInvalidMessage, "admin public key is not configured")
+		return false
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "failed to read request body")
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "invalid JSON payload")
+		return false
+	}
+	return true
+}
+
+func (s *Server) verifyAndRecordAdminSignature(w http.ResponseWriter, domain, payload string, timestamp int64, signature string, verifyFn func(now time.Time) error) bool {
+	now := time.Now()
+	if err := verifyFn(now); err != nil {
+		code := protocol.ErrCodeInvalidSignature
+		if errors.Is(err, auth.ErrTimestampExpired) {
+			code = protocol.ErrCodeTimestampExpired
+		}
+		writeAdminError(w, http.StatusUnauthorized, code, err.Error())
+		return false
+	}
+	if err := s.replays.CheckAndRecordPayload(s.adminPubKeyHex, domain, payload, timestamp, signature, now, s.cfg.MaxAuthSkew); err != nil {
+		writeAdminError(w, http.StatusUnauthorized, protocol.ErrCodeReplayDetected, err.Error())
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleAdminRoomBind(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AdminBindRequest
+	if !s.prepareAdminRequest(w, r, &req) {
+		return
+	}
+
+	roomID := room.NormalizeRoomID(req.RoomID)
+	if !room.IsValidRoomID(roomID) {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "invalid room_id")
+		return
+	}
+	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
+	if _, err := auth.DecodeHostID(hostID); err != nil {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "invalid host_id")
+		return
+	}
+	mode := room.NormalizeMode(req.Mode)
+	if !room.IsValidMode(mode) {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "invalid mode (must be empty, p2p, or static)")
+		return
+	}
+
+	payload := auth.AdminBindPayload(roomID, hostID, mode, req.Timestamp)
+	if !s.verifyAndRecordAdminSignature(w, "admin-bind", payload, req.Timestamp, req.Signature, func(now time.Time) error {
+		return auth.VerifyAdminBind(s.adminPubKeyHex, roomID, hostID, mode, req.Timestamp, req.Signature, now, s.cfg.MaxAuthSkew)
+	}) {
+		return
+	}
+
+	if err := s.rooms.BindRoom(roomID, hostID, mode); err != nil {
+		if errors.Is(err, room.ErrHostConflict) {
+			writeAdminError(w, http.StatusConflict, protocol.ErrCodeHostConflict, err.Error())
+			return
+		}
+		writeAdminError(w, http.StatusInternalServerError, protocol.ErrCodeInvalidMessage, err.Error())
+		return
+	}
+
+	s.log.Printf("admin bound room %q to host %s... (mode=%q)", roomID, hostID[:12], mode)
+	writeJSON(w, http.StatusOK, protocol.AdminRoomResponse{
+		Status: "bound",
+		RoomID: roomID,
+		HostID: hostID,
+		Mode:   mode,
+	})
+}
+
+func (s *Server) handleAdminRoomUnbind(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AdminUnbindRequest
+	if !s.prepareAdminRequest(w, r, &req) {
+		return
+	}
+
+	roomID := room.NormalizeRoomID(req.RoomID)
+	if !room.IsValidRoomID(roomID) {
+		writeAdminError(w, http.StatusBadRequest, protocol.ErrCodeInvalidMessage, "invalid room_id")
+		return
+	}
+
+	payload := auth.AdminUnbindPayload(roomID, req.Timestamp)
+	if !s.verifyAndRecordAdminSignature(w, "admin-unbind", payload, req.Timestamp, req.Signature, func(now time.Time) error {
+		return auth.VerifyAdminUnbind(s.adminPubKeyHex, roomID, req.Timestamp, req.Signature, now, s.cfg.MaxAuthSkew)
+	}) {
+		return
+	}
+
+	if err := s.rooms.UnbindRoom(roomID); err != nil {
+		if errors.Is(err, room.ErrRoomNotFound) {
+			writeAdminError(w, http.StatusNotFound, protocol.ErrCodeRoomNotFound, err.Error())
+			return
+		}
+		writeAdminError(w, http.StatusInternalServerError, protocol.ErrCodeInvalidMessage, err.Error())
+		return
+	}
+
+	s.log.Printf("admin unbound room %q", roomID)
+	writeJSON(w, http.StatusOK, protocol.AdminRoomResponse{
+		Status: "unbound",
+		RoomID: roomID,
+	})
+}
+
+func (s *Server) handleAdminRoomList(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AdminListRequest
+	if !s.prepareAdminRequest(w, r, &req) {
+		return
+	}
+
+	payload := auth.AdminListPayload(req.Timestamp)
+	if !s.verifyAndRecordAdminSignature(w, "admin-list", payload, req.Timestamp, req.Signature, func(now time.Time) error {
+		return auth.VerifyAdminList(s.adminPubKeyHex, req.Timestamp, req.Signature, now, s.cfg.MaxAuthSkew)
+	}) {
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.AdminListResponse{
+		Rooms: s.rooms.ListRooms(),
+	})
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if handleCORS(w, r, "GET, HEAD, OPTIONS", "Content-Type") {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -229,74 +401,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
-}
-
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if s.cfg.MetricsToken != "" {
-		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-		const prefix = "Bearer "
-		if !strings.HasPrefix(authHdr, prefix) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="p2p-web-metrics"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		gotHash := sha256.Sum256([]byte(strings.TrimSpace(authHdr[len(prefix):])))
-		wantHash := sha256.Sum256([]byte(s.cfg.MetricsToken))
-		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="p2p-web-metrics"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	} else {
-		// When no -metrics-token is configured, restrict metrics exposure to loopback clients only.
-		clientIP := net.ParseIP(extractClientIP(r, s.cfg.TrustProxyHeaders, s.trustedProxies))
-		if clientIP == nil || !clientIP.IsLoopback() {
-			http.Error(w, "metrics access restricted to loopback unless -metrics-token is set", http.StatusForbidden)
-			return
-		}
-	}
-
-	var boundRooms, onlineRooms, staticRooms, sigClients int
-	if s.rooms != nil {
-		boundRooms, onlineRooms, staticRooms, sigClients = s.rooms.Stats()
-	}
-
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	fmt.Fprintf(w, "# HELP p2pweb_bound_rooms Total configured room bindings.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_bound_rooms gauge\n")
-	fmt.Fprintf(w, "p2pweb_bound_rooms %d\n", boundRooms)
-	fmt.Fprintf(w, "# HELP p2pweb_online_rooms Currently registered and online P2P rooms.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_online_rooms gauge\n")
-	fmt.Fprintf(w, "p2pweb_online_rooms %d\n", onlineRooms)
-	fmt.Fprintf(w, "# HELP p2pweb_static_rooms Persisted or directory-backed non-P2P static rooms.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_static_rooms gauge\n")
-	fmt.Fprintf(w, "p2pweb_static_rooms %d\n", staticRooms)
-	fmt.Fprintf(w, "# HELP p2pweb_signaling_clients Active browser signaling WebSocket connections.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_signaling_clients gauge\n")
-	fmt.Fprintf(w, "p2pweb_signaling_clients %d\n", sigClients)
-	fmt.Fprintf(w, "# HELP p2pweb_http_static_requests_total Total static/SPA HTTP requests served.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_http_static_requests_total counter\n")
-	fmt.Fprintf(w, "p2pweb_http_static_requests_total %d\n", s.metrics.staticRequestsTotal.Load())
-	fmt.Fprintf(w, "# HELP p2pweb_host_registrations_total Total authenticated Host registrations.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_host_registrations_total counter\n")
-	fmt.Fprintf(w, "p2pweb_host_registrations_total %d\n", s.metrics.hostRegistrationsTotal.Load())
-	fmt.Fprintf(w, "# HELP p2pweb_bundle_uploads_total Total validated static bundle uploads.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_bundle_uploads_total counter\n")
-	fmt.Fprintf(w, "p2pweb_bundle_uploads_total %d\n", s.metrics.bundleUploadsTotal.Load())
-	fmt.Fprintf(w, "# HELP p2pweb_client_signals_total Total accepted Client signaling sessions.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_client_signals_total counter\n")
-	fmt.Fprintf(w, "p2pweb_client_signals_total %d\n", s.metrics.clientSignalsTotal.Load())
-	fmt.Fprintf(w, "# HELP p2pweb_rate_limited_total Total signaling/upload requests rejected by IP rate limiter.\n")
-	fmt.Fprintf(w, "# TYPE p2pweb_rate_limited_total counter\n")
-	fmt.Fprintf(w, "p2pweb_rate_limited_total %d\n", s.metrics.rateLimitedTotal.Load())
 }
 
 func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
@@ -332,7 +436,7 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(msg.Mode))
+	mode := room.NormalizeMode(msg.Mode)
 	if mode == "" {
 		mode = protocol.RoomModeP2P
 	}
@@ -373,7 +477,6 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.metrics.hostRegistrationsTotal.Add(1)
 	s.rooms.ClaimRoomWithBundle(roomID, bundleSHA, conn)
 	defer s.rooms.DeactivateRoom(roomID, conn)
 
@@ -384,6 +487,8 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 				errCode := protocol.ErrCodeUploadFailed
 				if errors.Is(err, room.ErrModeNotAllowed) {
 					errCode = protocol.ErrCodeModeNotAllowed
+				} else if errors.Is(err, room.ErrHostNotBound) {
+					errCode = protocol.ErrCodeHostNotBound
 				}
 				_ = sendWSError(conn, errCode, err.Error())
 				return
@@ -401,7 +506,14 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		stopKeepalive := s.startKeepalive(conn)
 		defer stopKeepalive()
 
-		s.rooms.ActivateRoom(roomID, hostID, bundleSHA, conn)
+		if err := s.rooms.ActivateRoom(roomID, hostID, bundleSHA, conn); err != nil {
+			errCode := protocol.ErrCodeHostNotBound
+			if errors.Is(err, room.ErrModeNotAllowed) {
+				errCode = protocol.ErrCodeModeNotAllowed
+			}
+			_ = sendWSError(conn, errCode, err.Error())
+			return
+		}
 		s.log.Printf("room %q online (cache hit, sha256=%s)", roomID, bundleSHA[:12])
 		if err := conn.WriteJSON(protocol.Message{
 			Type:         protocol.TypeRegistered,
@@ -456,8 +568,14 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) {
+	if handleCORS(w, r, "POST, OPTIONS", "Content-Type, X-Upload-Token") {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.allowRate(w, r) {
 		return
 	}
 
@@ -486,7 +604,6 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.metrics.bundleUploadsTotal.Add(1)
 	if err := s.rooms.ActivateUploadedRoom(pending); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -507,9 +624,7 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"status":        "registered",
 		"room_id":       pending.RoomID,
 		"bundle_sha256": pending.BundleSHA256,
@@ -545,7 +660,6 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 		_ = sendWSError(conn, code, err.Error())
 		return
 	}
-	s.metrics.clientSignalsTotal.Add(1)
 	clientID := sess.ID
 
 	defer func() {
@@ -616,9 +730,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	s.metrics.staticRequestsTotal.Add(1)
 
-	sha, staticDir, _, err := s.rooms.ResolveStaticTarget(roomID)
+	sha, _, err := s.rooms.ResolveStaticTarget(roomID)
 	if err != nil {
 		if errors.Is(err, room.ErrRoomNotFound) {
 			http.NotFound(w, r)
@@ -628,30 +741,10 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 		return
 	}
 
-	var rootDir string
-	var checkSymlink bool
-	if staticDir != "" {
-		realRoot, err := filepath.EvalSymlinks(staticDir)
-		if err != nil {
-			http.Error(w, "static directory unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		rootDir = realRoot
-		checkSymlink = true
-	} else {
-		bundleDir, err := s.store.Dir(sha)
-		if err != nil {
-			http.Error(w, "bundle unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		rootDir = bundleDir
-	}
-
-	etagFor := func(relPath string, st os.FileInfo) string {
-		if sha != "" {
-			return bundleETag(sha, relPath)
-		}
-		return fmt.Sprintf(`"dir-%x-%x"`, st.ModTime().UnixNano(), st.Size())
+	rootDir, err := s.store.Dir(sha)
+	if err != nil {
+		http.Error(w, "bundle unavailable", http.StatusServiceUnavailable)
+		return
 	}
 
 	rel := strings.TrimPrefix(cleanURLPath, "/")
@@ -661,25 +754,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 			http.NotFound(w, r)
 			return
 		}
-		resolved, st, escaped, ok := statSafeStatic(rootDir, targetPath, checkSymlink)
-		if escaped {
-			http.NotFound(w, r)
-			return
-		}
-		if ok {
+		if st, err := os.Stat(targetPath); err == nil {
 			if st.Mode().IsRegular() {
-				serveStaticFile(w, r, resolved, etagFor(rel, st), path.Base(cleanURLPath) == "index.html")
+				serveStaticFile(w, r, targetPath, bundleETag(sha, rel), path.Base(cleanURLPath) == "index.html")
 				return
 			}
 			if st.IsDir() {
-				dirIdx := filepath.Join(resolved, "index.html")
-				idxResolved, idxStat, idxEscaped, idxOK := statSafeStatic(rootDir, dirIdx, checkSymlink)
-				if idxEscaped {
-					http.NotFound(w, r)
-					return
-				}
-				if idxOK && idxStat.Mode().IsRegular() {
-					serveStaticFile(w, r, idxResolved, etagFor(rel+"/index.html", idxStat), true)
+				dirIdx := filepath.Join(targetPath, "index.html")
+				if idxStat, err := os.Stat(dirIdx); err == nil && idxStat.Mode().IsRegular() {
+					serveStaticFile(w, r, dirIdx, bundleETag(sha, rel+"/index.html"), true)
 					return
 				}
 			} else {
@@ -697,31 +780,12 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 
 	// SPA fallback to index.html without modifying HTML content.
 	idxPath := filepath.Join(rootDir, "index.html")
-	idxResolved, idxStat, escaped, ok := statSafeStatic(rootDir, idxPath, checkSymlink)
-	if escaped || !ok || !idxStat.Mode().IsRegular() {
+	idxStat, err := os.Stat(idxPath)
+	if err != nil || !idxStat.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
-	serveStaticFile(w, r, idxResolved, etagFor("index.html", idxStat), true)
-}
-
-func statSafeStatic(rootDir, targetPath string, checkSymlink bool) (resolved string, st os.FileInfo, escaped, ok bool) {
-	resolved = targetPath
-	if checkSymlink {
-		var err error
-		resolved, err = filepath.EvalSymlinks(targetPath)
-		if err != nil {
-			return "", nil, false, false
-		}
-		if !isSubPath(rootDir, resolved) {
-			return "", nil, true, false
-		}
-	}
-	st, err := os.Stat(resolved)
-	if err != nil {
-		return "", nil, false, false
-	}
-	return resolved, st, false, true
+	serveStaticFile(w, r, idxPath, bundleETag(sha, "index.html"), true)
 }
 
 func bundleETag(sha, relPath string) string {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,9 @@ const (
 var (
 	ErrRoomNotFound       = errors.New("room not found")
 	ErrHostNotBound       = errors.New("host_id is not bound to any room")
+	ErrHostConflict       = errors.New("host_id is already bound to another room")
+	ErrInvalidRoomID      = errors.New("invalid room_id")
+	ErrInvalidMode        = errors.New("invalid room mode")
 	ErrRoomOffline        = errors.New("room is offline")
 	ErrRoomFull           = errors.New("room signaling client limit reached")
 	ErrP2PDisabled        = errors.New("room is static-only (P2P disabled)")
@@ -33,13 +37,11 @@ var (
 	ErrHostDisconnected   = errors.New("host signaling connection closed before activation")
 )
 
-// Binding configures how a room_id is served and authenticated.
-// In rooms.json, each entry can be either a host_id string shorthand
-// or a structured Binding object (supporting static/no-P2P or server-local static_dir rooms).
+// Binding configures how a room_id is authenticated and whether its registration mode is restricted.
 type Binding struct {
-	HostID    string `json:"host_id,omitempty"`
-	Mode      string `json:"mode,omitempty"`       // "", "p2p", or "static"
-	StaticDir string `json:"static_dir,omitempty"` // optional pure local directory on Server (no P2P, no keepalive)
+	HostID    string `json:"host_id"`
+	Mode      string `json:"mode,omitempty"` // "", "p2p", or "static"
+	UpdatedAt int64  `json:"updated_at,omitempty"`
 }
 
 // StaticRoom stores a persisted bundle-backed static (non-P2P) room that remains online without keepalive.
@@ -77,10 +79,12 @@ type PendingUpload struct {
 	ExpiresAt    time.Time
 }
 
-// Manager maintains static room bindings, active P2P rooms, persistent static rooms, and pending uploads.
+// Manager maintains dynamic room bindings, active P2P rooms, persistent static rooms, and pending uploads.
 type Manager struct {
 	mu                sync.RWMutex
-	persistMu         sync.Mutex
+	bindingsPersistMu sync.Mutex
+	staticPersistMu   sync.Mutex
+	bindingsFile      string
 	stateFile         string
 	bindings          map[string]Binding
 	hostToRoom        map[string]string
@@ -92,7 +96,7 @@ type Manager struct {
 	maxClientsPerRoom int
 }
 
-// NewManager constructs a room Manager from a simple room_id -> host_id map.
+// NewManager constructs a room Manager from an optional initial room_id -> host_id map.
 func NewManager(bindings map[string]string) (*Manager, error) {
 	cfg := make(map[string]Binding, len(bindings))
 	for roomID, hostID := range bindings {
@@ -101,71 +105,12 @@ func NewManager(bindings map[string]string) (*Manager, error) {
 	return NewManagerWithBindings(cfg)
 }
 
-// NewManagerWithBindings constructs a room Manager supporting both P2P and static/local room bindings.
+// NewManagerWithBindings constructs a room Manager supporting P2P and static room bindings.
 func NewManagerWithBindings(rawBindings map[string]Binding) (*Manager, error) {
-	bindings := make(map[string]Binding, len(rawBindings))
-	hostToRoom := make(map[string]string, len(rawBindings))
-
-	for rawRoomID, rawBinding := range rawBindings {
-		roomID := normalizeRoomID(rawRoomID)
-		if !isValidRoomID(roomID) {
-			return nil, fmt.Errorf("invalid room_id %q", rawRoomID)
-		}
-		if _, dup := bindings[roomID]; dup {
-			return nil, fmt.Errorf("duplicate room_id %q", roomID)
-		}
-
-		mode := strings.ToLower(strings.TrimSpace(rawBinding.Mode))
-		if mode != "" && mode != protocol.RoomModeP2P && mode != protocol.RoomModeStatic {
-			return nil, fmt.Errorf("invalid mode %q for room %q (must be empty, %q, or %q)", rawBinding.Mode, roomID, protocol.RoomModeP2P, protocol.RoomModeStatic)
-		}
-
-		hostID := strings.ToLower(strings.TrimSpace(rawBinding.HostID))
-		staticDir := strings.TrimSpace(rawBinding.StaticDir)
-
-		if staticDir != "" {
-			if hostID != "" {
-				return nil, fmt.Errorf("room %q cannot specify both static_dir and host_id", roomID)
-			}
-			if mode == protocol.RoomModeP2P {
-				return nil, fmt.Errorf("room %q with static_dir cannot use mode %q", roomID, protocol.RoomModeP2P)
-			}
-			absDir, err := filepath.Abs(staticDir)
-			if err != nil {
-				return nil, fmt.Errorf("resolve static_dir for room %q: %w", roomID, err)
-			}
-			realDir, err := filepath.EvalSymlinks(absDir)
-			if err != nil {
-				return nil, fmt.Errorf("eval static_dir for room %q: %w", roomID, err)
-			}
-			st, err := os.Stat(realDir)
-			if err != nil || !st.IsDir() {
-				return nil, fmt.Errorf("static_dir %q for room %q is not a directory", staticDir, roomID)
-			}
-			idxStat, err := os.Stat(filepath.Join(realDir, "index.html"))
-			if err != nil || idxStat.IsDir() {
-				return nil, fmt.Errorf("static_dir %q for room %q does not contain index.html", staticDir, roomID)
-			}
-			bindings[roomID] = Binding{
-				Mode:      protocol.RoomModeStatic,
-				StaticDir: realDir,
-			}
-			continue
-		}
-
-		if _, err := auth.DecodeHostID(hostID); err != nil {
-			return nil, fmt.Errorf("invalid host_id for room %q: %w", roomID, err)
-		}
-		if prevRoom, exists := hostToRoom[hostID]; exists {
-			return nil, fmt.Errorf("host_id %s already bound to room %q", hostID, prevRoom)
-		}
-		bindings[roomID] = Binding{
-			HostID: hostID,
-			Mode:   mode,
-		}
-		hostToRoom[hostID] = roomID
+	bindings, hostToRoom, err := validateBindingsMap(rawBindings)
+	if err != nil {
+		return nil, err
 	}
-
 	return &Manager{
 		bindings:          bindings,
 		hostToRoom:        hostToRoom,
@@ -176,6 +121,42 @@ func NewManagerWithBindings(rawBindings map[string]Binding) (*Manager, error) {
 		claimedBundles:    make(map[string]string),
 		maxClientsPerRoom: DefaultMaxClientsPerRoom,
 	}, nil
+}
+
+func validateBindingsMap(rawBindings map[string]Binding) (map[string]Binding, map[string]string, error) {
+	bindings := make(map[string]Binding, len(rawBindings))
+	hostToRoom := make(map[string]string, len(rawBindings))
+
+	for rawRoomID, rawBinding := range rawBindings {
+		roomID := NormalizeRoomID(rawRoomID)
+		if !IsValidRoomID(roomID) {
+			return nil, nil, fmt.Errorf("%w: %q", ErrInvalidRoomID, rawRoomID)
+		}
+		if _, dup := bindings[roomID]; dup {
+			return nil, nil, fmt.Errorf("duplicate room_id %q", roomID)
+		}
+
+		mode := NormalizeMode(rawBinding.Mode)
+		if !IsValidMode(mode) {
+			return nil, nil, fmt.Errorf("%w: %q for room %q", ErrInvalidMode, rawBinding.Mode, roomID)
+		}
+
+		hostID := strings.ToLower(strings.TrimSpace(rawBinding.HostID))
+		if _, err := auth.DecodeHostID(hostID); err != nil {
+			return nil, nil, fmt.Errorf("invalid host_id for room %q: %w", roomID, err)
+		}
+		if _, exists := hostToRoom[hostID]; exists {
+			return nil, nil, fmt.Errorf("%w: %s", ErrHostConflict, hostID)
+		}
+		bindings[roomID] = Binding{
+			HostID:    hostID,
+			Mode:      mode,
+			UpdatedAt: rawBinding.UpdatedAt,
+		}
+		hostToRoom[hostID] = roomID
+	}
+
+	return bindings, hostToRoom, nil
 }
 
 // SetMaxClientsPerRoom configures the maximum concurrent signaling clients per room.
@@ -189,37 +170,57 @@ func (m *Manager) SetMaxClientsPerRoom(limit int) {
 	m.maxClientsPerRoom = limit
 }
 
-// LoadManagerFromFile reads rooms.json (supporting both "room": "host_id" and Binding objects).
-func LoadManagerFromFile(path string) (*Manager, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read rooms file: %w", err)
-	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawMap); err != nil {
-		return nil, fmt.Errorf("parse rooms json: %w", err)
+// SetBindingsFile configures the file path used to persist dynamic room_id <-> host_id bindings.
+func (m *Manager) SetBindingsFile(path string) {
+	m.bindingsPersistMu.Lock()
+	defer m.bindingsPersistMu.Unlock()
+	m.mu.Lock()
+	m.bindingsFile = strings.TrimSpace(path)
+	m.mu.Unlock()
+}
+
+// LoadBindings restores persisted dynamic room bindings from disk.
+func (m *Manager) LoadBindings() (int, error) {
+	m.bindingsPersistMu.Lock()
+	defer m.bindingsPersistMu.Unlock()
+
+	m.mu.RLock()
+	bindingsFile := m.bindingsFile
+	m.mu.RUnlock()
+	if bindingsFile == "" {
+		return 0, nil
 	}
 
-	bindings := make(map[string]Binding, len(rawMap))
-	for roomID, rawVal := range rawMap {
-		var hostStr string
-		if err := json.Unmarshal(rawVal, &hostStr); err == nil {
-			bindings[roomID] = Binding{HostID: hostStr}
-			continue
+	data, err := os.ReadFile(bindingsFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
 		}
-		var b Binding
-		if err := json.Unmarshal(rawVal, &b); err != nil {
-			return nil, fmt.Errorf("parse room binding %q: %w", roomID, err)
-		}
-		bindings[roomID] = b
+		return 0, fmt.Errorf("read bindings file %q: %w", bindingsFile, err)
 	}
-	return NewManagerWithBindings(bindings)
+
+	var rawMap map[string]Binding
+	if err := json.Unmarshal(data, &rawMap); err != nil {
+		return 0, fmt.Errorf("parse bindings file %q: %w", bindingsFile, err)
+	}
+
+	bindings, hostToRoom, err := validateBindingsMap(rawMap)
+	if err != nil {
+		return 0, fmt.Errorf("validate bindings file %q: %w", bindingsFile, err)
+	}
+
+	m.mu.Lock()
+	m.bindings = bindings
+	m.hostToRoom = hostToRoom
+	m.mu.Unlock()
+
+	return len(bindings), nil
 }
 
 // SetStateFile configures the file path used to persist published static (non-P2P) rooms.
 func (m *Manager) SetStateFile(path string) {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	m.staticPersistMu.Lock()
+	defer m.staticPersistMu.Unlock()
 	m.mu.Lock()
 	m.stateFile = strings.TrimSpace(path)
 	m.mu.Unlock()
@@ -227,8 +228,8 @@ func (m *Manager) SetStateFile(path string) {
 
 // LoadStaticState restores persisted static rooms whose bindings and cached bundles are still valid.
 func (m *Manager) LoadStaticState(hasBundle func(sha string) bool) (int, error) {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	m.staticPersistMu.Lock()
+	defer m.staticPersistMu.Unlock()
 
 	m.mu.RLock()
 	stateFile := m.stateFile
@@ -268,12 +269,12 @@ func (m *Manager) LoadStaticState(hasBundle func(sha string) bool) (int, error) 
 		if sr == nil || sr.BundleSHA256 == "" {
 			continue
 		}
-		roomID := normalizeRoomID(rawID)
+		roomID := NormalizeRoomID(rawID)
 		b, bound := m.bindings[roomID]
-		if !bound || b.StaticDir != "" {
+		if !bound || b.HostID == "" {
 			continue
 		}
-		if b.HostID != "" && strings.ToLower(strings.TrimSpace(sr.HostID)) != b.HostID {
+		if strings.ToLower(strings.TrimSpace(sr.HostID)) != b.HostID {
 			continue
 		}
 		if b.Mode == protocol.RoomModeP2P {
@@ -295,9 +296,25 @@ func (m *Manager) LoadStaticState(hasBundle func(sha string) bool) (int, error) 
 	return restored, nil
 }
 
+func (m *Manager) persistBindingsLocked() error {
+	m.mu.RLock()
+	bindingsFile := m.bindingsFile
+	if bindingsFile == "" {
+		m.mu.RUnlock()
+		return nil
+	}
+	snapshot := make(map[string]Binding, len(m.bindings))
+	for k, v := range m.bindings {
+		snapshot[k] = v
+	}
+	m.mu.RUnlock()
+
+	return writeJSONAtomic(bindingsFile, ".bindings-*.json", snapshot)
+}
+
 func (m *Manager) persistStaticState() error {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
+	m.staticPersistMu.Lock()
+	defer m.staticPersistMu.Unlock()
 
 	m.mu.RLock()
 	stateFile := m.stateFile
@@ -312,16 +329,19 @@ func (m *Manager) persistStaticState() error {
 	}
 	m.mu.RUnlock()
 
-	encoded, err := json.MarshalIndent(snapshot, "", "  ")
+	return writeJSONAtomic(stateFile, ".static-state-*.json", snapshot)
+}
+
+func writeJSONAtomic(filePath, tempPattern string, payload any) error {
+	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	dir := filepath.Dir(stateFile)
+	dir := filepath.Dir(filePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".static-state-*.json")
+	tmp, err := os.CreateTemp(dir, tempPattern)
 	if err != nil {
 		return err
 	}
@@ -339,14 +359,20 @@ func (m *Manager) persistStaticState() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, stateFile); err != nil {
+	if err := os.Rename(tmpName, filePath); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
 }
 
-func isValidRoomID(id string) bool {
+// NormalizeRoomID normalizes a room subdomain identifier.
+func NormalizeRoomID(roomID string) string {
+	return strings.ToLower(strings.TrimSpace(roomID))
+}
+
+// IsValidRoomID reports whether id is a valid single DNS subdomain label.
+func IsValidRoomID(id string) bool {
 	if len(id) == 0 || len(id) > 63 {
 		return false
 	}
@@ -362,6 +388,155 @@ func isValidRoomID(id string) bool {
 	return true
 }
 
+// NormalizeMode normalizes a room registration mode constraint.
+func NormalizeMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
+// IsValidMode reports whether mode is empty (flexible), "p2p", or "static".
+func IsValidMode(mode string) bool {
+	return mode == "" || mode == protocol.RoomModeP2P || mode == protocol.RoomModeStatic
+}
+
+// BindRoom creates or updates a dynamic room_id <-> host_id binding and persists it.
+// If the bound host changes or the new mode conflicts with an active runtime state,
+// incompatible live/static state is evicted cleanly.
+func (m *Manager) BindRoom(rawRoomID, rawHostID, rawMode string) error {
+	roomID := NormalizeRoomID(rawRoomID)
+	if !IsValidRoomID(roomID) {
+		return ErrInvalidRoomID
+	}
+	hostID := strings.ToLower(strings.TrimSpace(rawHostID))
+	if _, err := auth.DecodeHostID(hostID); err != nil {
+		return err
+	}
+	mode := NormalizeMode(rawMode)
+	if !IsValidMode(mode) {
+		return ErrInvalidMode
+	}
+
+	m.bindingsPersistMu.Lock()
+	defer m.bindingsPersistMu.Unlock()
+
+	m.mu.Lock()
+	if existingRoom, exists := m.hostToRoom[hostID]; exists && existingRoom != roomID {
+		m.mu.Unlock()
+		return ErrHostConflict
+	}
+	prevBinding, hadPrev := m.bindings[roomID]
+	if hadPrev && prevBinding.HostID != "" && prevBinding.HostID != hostID {
+		if m.hostToRoom[prevBinding.HostID] == roomID {
+			delete(m.hostToRoom, prevBinding.HostID)
+		}
+	}
+	m.bindings[roomID] = Binding{
+		HostID:    hostID,
+		Mode:      mode,
+		UpdatedAt: time.Now().Unix(),
+	}
+	m.hostToRoom[hostID] = roomID
+	m.mu.Unlock()
+
+	if err := m.persistBindingsLocked(); err != nil {
+		m.mu.Lock()
+		if hadPrev {
+			if prevBinding.HostID != hostID && m.hostToRoom[hostID] == roomID {
+				delete(m.hostToRoom, hostID)
+			}
+			m.bindings[roomID] = prevBinding
+			m.hostToRoom[prevBinding.HostID] = roomID
+		} else {
+			delete(m.bindings, roomID)
+			if m.hostToRoom[hostID] == roomID {
+				delete(m.hostToRoom, hostID)
+			}
+		}
+		m.mu.Unlock()
+		return err
+	}
+
+	hostChanged := !hadPrev || prevBinding.HostID != hostID
+	evictOnline := hostChanged || mode == protocol.RoomModeStatic
+	evictStatic := hostChanged || mode == protocol.RoomModeP2P
+	m.evictRoomRuntime(roomID, evictOnline, evictStatic)
+	return nil
+}
+
+// UnbindRoom removes a room binding, persists the change, and tears down any active session.
+func (m *Manager) UnbindRoom(rawRoomID string) error {
+	roomID := NormalizeRoomID(rawRoomID)
+	if !IsValidRoomID(roomID) {
+		return ErrInvalidRoomID
+	}
+
+	m.bindingsPersistMu.Lock()
+	defer m.bindingsPersistMu.Unlock()
+
+	m.mu.Lock()
+	prevBinding, exists := m.bindings[roomID]
+	if !exists {
+		m.mu.Unlock()
+		return ErrRoomNotFound
+	}
+	delete(m.bindings, roomID)
+	if prevBinding.HostID != "" && m.hostToRoom[prevBinding.HostID] == roomID {
+		delete(m.hostToRoom, prevBinding.HostID)
+	}
+	m.mu.Unlock()
+
+	if err := m.persistBindingsLocked(); err != nil {
+		m.mu.Lock()
+		m.bindings[roomID] = prevBinding
+		if prevBinding.HostID != "" {
+			m.hostToRoom[prevBinding.HostID] = roomID
+		}
+		m.mu.Unlock()
+		return err
+	}
+
+	m.evictRoomRuntime(roomID, true, true)
+	return nil
+}
+
+func (m *Manager) evictRoomRuntime(roomID string, evictOnline, evictStatic bool) {
+	if !evictOnline && !evictStatic {
+		return
+	}
+
+	var prevClaim *ws.Conn
+	var oldOnline *OnlineRoom
+	var removedStatic bool
+
+	m.mu.Lock()
+	if evictOnline {
+		prevClaim = m.claimedHosts[roomID]
+		delete(m.claimedHosts, roomID)
+		delete(m.claimedBundles, roomID)
+		for tok, pending := range m.uploadTokens {
+			if pending.RoomID == roomID {
+				delete(m.uploadTokens, tok)
+			}
+		}
+		oldOnline = m.onlineRooms[roomID]
+		delete(m.onlineRooms, roomID)
+	}
+	if evictStatic {
+		if _, had := m.staticRooms[roomID]; had {
+			delete(m.staticRooms, roomID)
+			removedStatic = true
+		}
+	}
+	m.mu.Unlock()
+
+	if prevClaim != nil {
+		_ = prevClaim.Close()
+	}
+	closeReplacedRoom(oldOnline, nil)
+	if removedStatic {
+		_ = m.persistStaticState()
+	}
+}
+
 // LookupRoomByHostID returns the room_id bound to hostID.
 func (m *Manager) LookupRoomByHostID(hostID string) (string, error) {
 	m.mu.RLock()
@@ -375,11 +550,11 @@ func (m *Manager) LookupRoomByHostID(hostID string) (string, error) {
 
 // CanRegisterMode verifies whether roomID allows registering with mode ("p2p" or "static").
 func (m *Manager) CanRegisterMode(roomID, mode string) bool {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	b, ok := m.bindings[roomID]
-	if !ok || b.StaticDir != "" {
+	if !ok {
 		return false
 	}
 	if b.Mode == "" {
@@ -388,22 +563,51 @@ func (m *Manager) CanRegisterMode(roomID, mode string) bool {
 	return b.Mode == mode
 }
 
-// IsBoundRoom returns true if roomID exists in the static binding table.
+// IsBoundRoom returns true if roomID exists in the binding table.
 func (m *Manager) IsBoundRoom(roomID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, ok := m.bindings[normalizeRoomID(roomID)]
+	_, ok := m.bindings[NormalizeRoomID(roomID)]
 	return ok
 }
 
-func normalizeRoomID(roomID string) string {
-	return strings.ToLower(strings.TrimSpace(roomID))
+// ListRooms returns a sorted snapshot of all bound rooms and their runtime status.
+func (m *Manager) ListRooms() []protocol.AdminRoomInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	rooms := make([]protocol.AdminRoomInfo, 0, len(m.bindings))
+	for roomID, b := range m.bindings {
+		info := protocol.AdminRoomInfo{
+			RoomID:    roomID,
+			HostID:    b.HostID,
+			Mode:      b.Mode,
+			Status:    "offline",
+			UpdatedAt: b.UpdatedAt,
+		}
+		if r, ok := m.onlineRooms[roomID]; ok {
+			info.Status = "online"
+			info.Clients = len(r.Clients)
+			info.BundleSHA256 = r.BundleSHA256
+		} else if st, ok := m.staticRooms[roomID]; ok {
+			info.Status = "static"
+			info.BundleSHA256 = st.BundleSHA256
+			if st.UpdatedAt > info.UpdatedAt {
+				info.UpdatedAt = st.UpdatedAt
+			}
+		}
+		rooms = append(rooms, info)
+	}
+	sort.Slice(rooms, func(i, j int) bool {
+		return rooms[i].RoomID < rooms[j].RoomID
+	})
+	return rooms
 }
 
 // ClaimRoomWithBundle records hostConn and its target bundle SHA-256 as the latest
 // authenticated session for roomID, displacing any older pending or online host session.
 func (m *Manager) ClaimRoomWithBundle(roomID, bundleSHA256 string, hostConn *ws.Conn) {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 
 	m.mu.Lock()
 	prevClaim := m.claimedHosts[roomID]
@@ -439,10 +643,21 @@ func (m *Manager) ClaimRoom(roomID string, hostConn *ws.Conn) {
 }
 
 // ActivateRoom marks a room online in P2P mode with the specified bundle SHA-256 and host connection.
-func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn) {
-	roomID = normalizeRoomID(roomID)
+func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws.Conn) error {
+	roomID = NormalizeRoomID(roomID)
+	hostID = strings.ToLower(strings.TrimSpace(hostID))
 
 	m.mu.Lock()
+	b, ok := m.bindings[roomID]
+	if !ok || b.HostID != hostID {
+		m.mu.Unlock()
+		return ErrHostNotBound
+	}
+	if b.Mode != "" && b.Mode != protocol.RoomModeP2P {
+		m.mu.Unlock()
+		return ErrModeNotAllowed
+	}
+
 	prevClaim := m.claimedHosts[roomID]
 	m.claimedHosts[roomID] = hostConn
 	for tok, pending := range m.uploadTokens {
@@ -462,6 +677,7 @@ func (m *Manager) ActivateRoom(roomID, hostID, bundleSHA256 string, hostConn *ws
 	if wasStatic {
 		_ = m.persistStaticState()
 	}
+	return nil
 }
 
 // PublishStaticRoom activates a room in persistent static-only (no-P2P, no-keepalive) mode.
@@ -471,11 +687,16 @@ func (m *Manager) PublishStaticRoom(roomID, hostID, bundleSHA256 string) error {
 
 // PublishStaticRoomForSession activates a static room while preserving keepConn until caller sends TypeRegistered.
 func (m *Manager) PublishStaticRoomForSession(roomID, hostID, bundleSHA256 string, keepConn *ws.Conn) error {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
+	hostID = strings.ToLower(strings.TrimSpace(hostID))
 
 	m.mu.Lock()
 	b, ok := m.bindings[roomID]
-	if !ok || b.StaticDir != "" || (b.Mode != "" && b.Mode != protocol.RoomModeStatic) {
+	if !ok || b.HostID != hostID {
+		m.mu.Unlock()
+		return ErrHostNotBound
+	}
+	if b.Mode != "" && b.Mode != protocol.RoomModeStatic {
 		m.mu.Unlock()
 		return ErrModeNotAllowed
 	}
@@ -524,26 +745,31 @@ func (m *Manager) PublishStaticRoomForSession(roomID, hostID, bundleSHA256 strin
 }
 
 // ActivateUploadedRoom activates a room after bundle upload only if p.HostConn
-// is still the latest claimed host session for p.RoomID.
+// is still the latest claimed host session for p.RoomID and binding still matches.
 func (m *Manager) ActivateUploadedRoom(p *PendingUpload) error {
-	roomID := normalizeRoomID(p.RoomID)
+	roomID := NormalizeRoomID(p.RoomID)
+	hostID := strings.ToLower(strings.TrimSpace(p.HostID))
 
 	m.mu.Lock()
 	if curClaim, ok := m.claimedHosts[roomID]; !ok || curClaim != p.HostConn {
 		m.mu.Unlock()
 		return ErrHostDisconnected
 	}
+	b, ok := m.bindings[roomID]
+	if !ok || b.HostID != hostID {
+		m.mu.Unlock()
+		return ErrHostNotBound
+	}
 
 	if p.Mode == protocol.RoomModeStatic {
-		b, ok := m.bindings[roomID]
-		if !ok || b.StaticDir != "" || (b.Mode != "" && b.Mode != protocol.RoomModeStatic) {
+		if b.Mode != "" && b.Mode != protocol.RoomModeStatic {
 			m.mu.Unlock()
 			return ErrModeNotAllowed
 		}
 		prevStatic, hadPrevStatic := m.staticRooms[roomID]
 		entry := &StaticRoom{
 			RoomID:       roomID,
-			HostID:       p.HostID,
+			HostID:       hostID,
 			BundleSHA256: p.BundleSHA256,
 			UpdatedAt:    time.Now().Unix(),
 		}
@@ -586,9 +812,13 @@ func (m *Manager) ActivateUploadedRoom(p *PendingUpload) error {
 		return nil
 	}
 
+	if b.Mode != "" && b.Mode != protocol.RoomModeP2P {
+		m.mu.Unlock()
+		return ErrModeNotAllowed
+	}
 	_, wasStatic := m.staticRooms[roomID]
 	delete(m.staticRooms, roomID)
-	old := m.assignOnlineRoomLocked(roomID, p.HostID, p.BundleSHA256, p.HostConn)
+	old := m.assignOnlineRoomLocked(roomID, hostID, p.BundleSHA256, p.HostConn)
 	m.mu.Unlock()
 
 	closeReplacedRoom(old, p.HostConn)
@@ -627,7 +857,7 @@ func closeReplacedRoom(old *OnlineRoom, newHostConn *ws.Conn) {
 // DeactivateRoom marks a P2P room offline if hostConn matches the currently active connection,
 // and revokes any unconsumed upload tokens or pending claims associated with hostConn.
 func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 
 	m.mu.Lock()
 	if m.claimedHosts[roomID] == hostConn {
@@ -656,48 +886,39 @@ func (m *Manager) DeactivateRoom(roomID string, hostConn *ws.Conn) {
 	}
 }
 
-// ResolveStaticTarget resolves how HTTP static files should be served for roomID.
-// For P2P online rooms and persisted static rooms it returns bundleSHA;
-// for server-local static_dir rooms it returns staticDir.
-func (m *Manager) ResolveStaticTarget(roomID string) (bundleSHA, staticDir string, isP2P bool, err error) {
-	roomID = normalizeRoomID(roomID)
+// ResolveStaticTarget resolves the active bundle SHA-256 for roomID and whether P2P is active.
+func (m *Manager) ResolveStaticTarget(roomID string) (bundleSHA string, isP2P bool, err error) {
+	roomID = NormalizeRoomID(roomID)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	b, bound := m.bindings[roomID]
-	if !bound {
-		return "", "", false, ErrRoomNotFound
-	}
-	if b.StaticDir != "" {
-		return "", b.StaticDir, false, nil
+	if _, bound := m.bindings[roomID]; !bound {
+		return "", false, ErrRoomNotFound
 	}
 	if r, ok := m.onlineRooms[roomID]; ok {
-		return r.BundleSHA256, "", true, nil
+		return r.BundleSHA256, true, nil
 	}
 	if st, ok := m.staticRooms[roomID]; ok {
-		return st.BundleSHA256, "", false, nil
+		return st.BundleSHA256, false, nil
 	}
-	return "", "", false, ErrRoomOffline
+	return "", false, ErrRoomOffline
 }
 
 // GetBundleSHA returns the active bundle SHA-256 for an online or published static room.
 func (m *Manager) GetBundleSHA(roomID string) (string, error) {
-	sha, _, _, err := m.ResolveStaticTarget(roomID)
+	sha, _, err := m.ResolveStaticTarget(roomID)
 	return sha, err
 }
 
 // RegisterClient attaches a browser signaling connection to an online P2P room and returns its ClientSession.
 func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *ClientSession, hostConn *ws.Conn, err error) {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	b, bound := m.bindings[roomID]
 	if !bound {
 		return nil, nil, ErrRoomNotFound
-	}
-	if b.StaticDir != "" {
-		return nil, nil, ErrP2PDisabled
 	}
 	r, ok := m.onlineRooms[roomID]
 	if !ok {
@@ -723,7 +944,7 @@ func (m *Manager) RegisterClient(roomID string, clientConn *ws.Conn) (sess *Clie
 // RemoveClient removes a browser signaling connection from an online room
 // only if clientConn still belongs to the currently active room session.
 func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws.Conn {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -741,7 +962,7 @@ func (m *Manager) RemoveClient(roomID, clientID string, clientConn *ws.Conn) *ws
 
 // SendToClient enqueues a signaling message from senderHost for a client without blocking the caller.
 func (m *Manager) SendToClient(roomID string, senderHost *ws.Conn, clientID string, msg protocol.Message) bool {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 	m.mu.RLock()
 	r, ok := m.onlineRooms[roomID]
 	if !ok || r.HostConn != senderHost {
@@ -770,7 +991,7 @@ func (m *Manager) IssueUploadToken(roomID, hostID, bundleSHA256 string, hostConn
 
 // IssueUploadTokenForMode creates a one-time upload token bound to a pending host registration and mode.
 func (m *Manager) IssueUploadTokenForMode(roomID, hostID, bundleSHA256, mode string, hostConn *ws.Conn, ttl time.Duration) string {
-	roomID = normalizeRoomID(roomID)
+	roomID = NormalizeRoomID(roomID)
 	if mode == "" {
 		mode = protocol.RoomModeP2P
 	}
@@ -816,24 +1037,6 @@ func (m *Manager) ConsumeUploadToken(token string) (*PendingUpload, error) {
 		return nil, ErrInvalidUploadToken
 	}
 	return p, nil
-}
-
-// Stats returns point-in-time counts of configured rooms, online P2P rooms, static rooms, and signaling clients.
-func (m *Manager) Stats() (boundRooms, onlineRooms, staticRooms, signalingClients int) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	boundRooms = len(m.bindings)
-	onlineRooms = len(m.onlineRooms)
-	for _, b := range m.bindings {
-		if b.StaticDir != "" {
-			staticRooms++
-		}
-	}
-	staticRooms += len(m.staticRooms)
-	for _, r := range m.onlineRooms {
-		signalingClients += len(r.Clients)
-	}
-	return boundRooms, onlineRooms, staticRooms, signalingClients
 }
 
 // ActiveBundleSHAs returns the set of bundle SHA-256 digests currently referenced by

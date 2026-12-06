@@ -1,25 +1,25 @@
 import {
   generateHostKeyPair,
   parsePrivateKeyPEM,
+  signAdminBind,
+  signAdminList,
+  signAdminUnbind,
   signRegistration,
 } from './portal-crypto.js';
 import {
   buildDeterministicZip,
-  buildRoomsJsonObject,
+  deriveServerEndpoints,
+  inferBaseDomainFromHost,
   isValidHostID,
-  parsePrometheusMetrics,
-  parseRoomsJson,
   validateRoomId,
+  validateRoomMode,
 } from './portal-zip.js';
 
-const STORAGE_ROOMS_KEY = 'p2p_web_admin_rooms_v1';
-const STORAGE_DOMAIN_KEY = 'p2p_web_admin_base_domain_v1';
-const STORAGE_TOKEN_PERSIST_KEY = 'p2p_web_admin_metrics_token_v1';
-const SESSION_TOKEN_KEY = 'p2p_web_admin_metrics_token_session_v1';
+const STORAGE_SERVER_URL_KEY = 'p2p_web_admin_server_url_v2';
+const STORAGE_DOMAIN_KEY = 'p2p_web_admin_base_domain_v2';
 
 const TAB_PATHS = {
-  overview: '/',
-  rooms: '/rooms',
+  bind: '/',
   publish: '/publish',
   keys: '/keys',
 };
@@ -33,70 +33,52 @@ const DEFAULT_INLINE_HTML = `<!doctype html>
 </head>
 <body style="font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px;">
   <h1>纯静态 Room 已上线</h1>
-  <p>该页面通过 p2p-web 管理控制台直接打包、签名并持久化发布，无需后台保活。</p>
+  <p>该页面通过 p2p-web 浏览器直连打包、签名并持久化发布，无需后台保活。</p>
 </body>
 </html>
 `;
 
 const state = {
+  serverUrl: '',
   baseDomain: '',
-  rooms: [],
+  activeAdminKey: null,
   activePublishKey: null,
+  adminRooms: [],
   selectedDirEntries: [],
   lastGeneratedKey: null,
-  autoRefreshTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
 
-function inferBaseDomain(hostname) {
-  const host = String(hostname || '').toLowerCase().trim();
+function defaultServerUrl() {
+  const saved = localStorage.getItem(STORAGE_SERVER_URL_KEY);
+  if (saved) return saved;
+  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+    return window.location.origin;
+  }
+  return 'http://127.0.0.1:8080';
+}
+
+function defaultBaseDomain(serverUrl) {
   const saved = localStorage.getItem(STORAGE_DOMAIN_KEY);
   if (saved) return saved;
-  const parts = host.split('.').filter(Boolean);
-  if (parts.length >= 2 && host !== '127.0.0.1' && host !== 'localhost') {
-    return parts.slice(1).join('.');
-  }
-  return 'phenix.my';
-}
-
-function getCurrentRoomId(baseDomain) {
-  const host = String(window.location.hostname || '').toLowerCase();
-  const suffix = '.' + baseDomain.toLowerCase();
-  if (host.endsWith(suffix)) {
-    const sub = host.slice(0, -suffix.length);
-    if (sub && !sub.includes('.')) return sub;
-  }
-  return 'admin';
-}
-
-function buildRoomURL(roomId) {
-  const proto = window.location.protocol === 'http:' ? 'http:' : 'https:';
-  const port = window.location.port ? `:${window.location.port}` : '';
-  return `${proto}//${roomId}.${state.baseDomain}${port}/`;
-}
-
-function loadRooms() {
   try {
-    const raw = localStorage.getItem(STORAGE_ROOMS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
-    }
+    const ep = deriveServerEndpoints(serverUrl);
+    return inferBaseDomainFromHost(ep.hostname);
   } catch {
-    // Fall back to defaults below.
+    return inferBaseDomainFromHost(window.location.hostname);
   }
-  const currentId = getCurrentRoomId(state.baseDomain);
-  return [
-    { roomId: currentId, mode: 'static', hostId: '', staticDir: '', note: '管理控制台（当前 Room）' },
-    { roomId: 'hello', mode: 'p2p', hostId: '', staticDir: '', note: 'WebRTC P2P Ping 示例' },
-    { roomId: 'files', mode: 'p2p', hostId: '', staticDir: '', note: 'P2P 文件浏览器与流式下载' },
-    { roomId: 'local', mode: 'static', hostId: '', staticDir: '', note: '纯本地静态工具示例' },
-  ];
 }
 
-function persistRooms() {
-  localStorage.setItem(STORAGE_ROOMS_KEY, JSON.stringify(state.rooms));
+function getEndpoints() {
+  return deriveServerEndpoints($('serverUrlInput').value);
+}
+
+function buildRoomURL(roomId, endpoints) {
+  const proto = endpoints.httpBase.startsWith('http://') ? 'http:' : 'https:';
+  const port = endpoints.port ? `:${endpoints.port}` : '';
+  const domain = state.baseDomain || inferBaseDomainFromHost(endpoints.hostname);
+  return `${proto}//${roomId}.${domain}${port}/`;
 }
 
 function setNotice(el, message, type = '') {
@@ -111,8 +93,15 @@ function setNotice(el, message, type = '') {
   el.className = type ? `notice ${type}` : 'notice';
 }
 
+function appendLog(preId, placeholder, line) {
+  const pre = $(preId);
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  pre.textContent += (pre.textContent === placeholder ? '' : '\n') + `[${ts}] ${line}`;
+  pre.scrollTop = pre.scrollHeight;
+}
+
 function switchTab(tabName, pushHistory = true) {
-  const validTab = TAB_PATHS[tabName] ? tabName : 'overview';
+  const validTab = TAB_PATHS[tabName] ? tabName : 'bind';
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === validTab);
   });
@@ -123,244 +112,346 @@ function switchTab(tabName, pushHistory = true) {
     try {
       window.history.pushState(null, '', TAB_PATHS[validTab]);
     } catch {
-      // Ignore if running under restricted file:// test environments.
+      // Ignore under file:// test environments.
     }
   }
 }
 
 function syncTabFromPath() {
   const p = window.location.pathname;
-  if (p === '/rooms') switchTab('rooms', false);
-  else if (p === '/publish') switchTab('publish', false);
+  if (p === '/publish') switchTab('publish', false);
   else if (p === '/keys') switchTab('keys', false);
-  else switchTab('overview', false);
+  else switchTab('bind', false);
 }
 
-function createRoomCardElement(room, allowManage) {
-  const card = document.createElement('div');
-  card.className = 'room-card';
-
-  const head = document.createElement('div');
-  head.className = 'room-head';
-
-  const domainEl = document.createElement('div');
-  domainEl.className = 'room-domain';
-  domainEl.textContent = `${room.roomId}.${state.baseDomain}`;
-
-  const badge = document.createElement('span');
-  const modeClass = room.mode === 'p2p' ? 'accent' : (room.mode === 'static' || room.mode === 'static_dir') ? 'ok' : 'warn';
-  badge.className = `pill ${modeClass}`;
-  badge.textContent = room.mode === 'static_dir'
-    ? 'static_dir'
-    : room.mode === 'static'
-      ? 'static · 无保活'
-      : room.mode === 'p2p'
-        ? 'p2p'
-        : 'flexible';
-
-  head.append(domainEl, badge);
-  card.appendChild(head);
-
-  if (room.note) {
-    const noteEl = document.createElement('div');
-    noteEl.className = 'muted';
-    noteEl.textContent = room.note;
-    card.appendChild(noteEl);
-  }
-
-  const metaEl = document.createElement('div');
-  metaEl.className = 'mono muted';
-  if (room.mode === 'static_dir') {
-    metaEl.textContent = `dir: ${room.staticDir}`;
-  } else if (room.hostId) {
-    metaEl.textContent = `host_id: ${room.hostId.slice(0, 18)}...${room.hostId.slice(-8)}`;
-  } else {
-    metaEl.textContent = '仅书签入口（未导入 host_id）';
-  }
-  card.appendChild(metaEl);
-
-  const actions = document.createElement('div');
-  actions.className = 'row';
-  actions.style.marginTop = '6px';
-
-  const openLink = document.createElement('a');
-  openLink.className = 'btn';
-  openLink.href = buildRoomURL(room.roomId);
-  openLink.target = '_blank';
-  openLink.rel = 'noopener noreferrer';
-  openLink.textContent = room.roomId === getCurrentRoomId(state.baseDomain) ? '当前控制台' : '打开入口 ↗';
-  actions.appendChild(openLink);
-
-  if (allowManage) {
-    const editBtn = document.createElement('button');
-    editBtn.className = 'btn secondary';
-    editBtn.textContent = '编辑';
-    editBtn.addEventListener('click', () => fillRoomForm(room));
-    actions.appendChild(editBtn);
-
-    const delBtn = document.createElement('button');
-    delBtn.className = 'btn danger';
-    delBtn.textContent = '删除';
-    delBtn.addEventListener('click', () => {
-      state.rooms = state.rooms.filter((item) => item.roomId !== room.roomId);
-      persistRooms();
-      renderRooms();
-    });
-    actions.appendChild(delBtn);
-  }
-
-  card.appendChild(actions);
-  return card;
-}
-
-function renderRooms() {
-  const preview = $('overviewRoomsPreview');
-  const full = $('roomsList');
-  preview.replaceChildren();
-  full.replaceChildren();
-
-  if (state.rooms.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'muted';
-    empty.textContent = '尚未配置任何 Room。可在下方添加或导入 rooms.json。';
-    full.appendChild(empty);
-  }
-
-  for (const room of state.rooms) {
-    preview.appendChild(createRoomCardElement(room, false));
-    full.appendChild(createRoomCardElement(room, true));
-  }
-
-  // Exportable rooms.json includes only valid bindings (with hostId or staticDir).
-  const validForExport = state.rooms.filter(
-    (r) => (r.mode === 'static_dir' && r.staticDir) || isValidHostID(r.hostId)
-  );
-  const obj = buildRoomsJsonObject(validForExport);
-  $('roomsJsonEditor').value = JSON.stringify(obj, null, 2);
-
-  renderCliGuide(validForExport);
-}
-
-function renderCliGuide(validRooms) {
-  const lines = [
-    `# 1. 启动公网 Server`,
-    `./bin/server -listen 127.0.0.1:10000 -base-domain ${state.baseDomain} -rooms ./rooms.json -cache-dir ./data/bundles`,
-    '',
-  ];
-  for (const r of validRooms) {
-    if (r.mode === 'static_dir') {
-      lines.push(`# Room "${r.roomId}" 直接由 Server 托管本地目录 ${r.staticDir}（无需 Host CLI）`);
-    } else if (r.mode === 'static') {
-      lines.push(`# Room "${r.roomId}" 一次性发布静态包（无需保活）:`);
-      lines.push(`./bin/host publish -key ./data/${r.roomId}.key -server https://signal.${state.baseDomain} -web-dir ./dist-${r.roomId}`);
-    } else {
-      lines.push(`# Room "${r.roomId}" 启动 P2P Host 守护进程:`);
-      lines.push(`./bin/host run -key ./data/${r.roomId}.key -server https://signal.${state.baseDomain} -web-dir ./web-${r.roomId}`);
-    }
-  }
-  if (validRooms.length === 0) {
-    lines.push('# 提示：在左侧添加带 host_id 或 static_dir 的房间后，此处将自动生成部署配置与启动命令。');
-  }
-  $('cliGuidePre').textContent = lines.join('\n');
-}
-
-function fillRoomForm(room) {
-  $('newRoomId').value = room.roomId;
-  $('newRoomMode').value = room.mode;
-  $('newRoomHostId').value = room.hostId || '';
-  $('newRoomStaticDir').value = room.staticDir || '';
-  $('newRoomNote').value = room.note || '';
-  updateRoomModeInputs();
-  switchTab('rooms');
-}
-
-function updateRoomModeInputs() {
-  const isDir = $('newRoomMode').value === 'static_dir';
-  $('newRoomHostWrap').hidden = isDir;
-  $('newRoomDirWrap').hidden = !isDir;
-}
-
-async function refreshHealthAndMetrics() {
+async function checkServerHealth() {
   const badge = $('healthBadge');
   const detail = $('healthDetailText');
-  const t0 = performance.now();
-
+  let endpoints;
   try {
-    const res = await fetch('/_p2p/health', { cache: 'no-store' });
+    endpoints = getEndpoints();
+  } catch (err) {
+    badge.className = 'pill err';
+    badge.textContent = 'URL 无效';
+    detail.textContent = err.message;
+    return;
+  }
+
+  const t0 = performance.now();
+  try {
+    const res = await fetch(`${endpoints.httpBase}/_p2p/health`, { cache: 'no-store' });
     const latency = Math.round(performance.now() - t0);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     badge.className = 'pill ok';
     badge.textContent = `Server OK · ${latency}ms`;
-    detail.textContent = `健康检查 ${body.status || 'ok'}（RTT ${latency} ms）`;
+    detail.textContent = `${endpoints.httpBase}/_p2p/health (${body.status || 'ok'}, ${latency} ms)`;
   } catch (err) {
     badge.className = 'pill err';
     badge.textContent = 'Server 不可达';
-    detail.textContent = `/_p2p/health 请求失败: ${err.message}`;
-  }
-
-  const token = $('metricsTokenInput').value.trim();
-  const headers = token ? { Authorization: `Bearer ${token}` } : {};
-  const statusBox = $('metricsStatusBox');
-
-  try {
-    const res = await fetch('/_p2p/metrics', { headers, cache: 'no-store' });
-    const text = await res.text();
-    if (!res.ok) {
-      $('rawMetricsPre').textContent = text || `HTTP ${res.status}`;
-      setNotice(
-        statusBox,
-        res.status === 401 || res.status === 403
-          ? `未获权访问 /_p2p/metrics (HTTP ${res.status})：Server 启用了 -metrics-token 保护或拒绝非 loopback 访问，请在上方填入正确的 Bearer Token。`
-          : `拉取 /_p2p/metrics 失败: HTTP ${res.status}`,
-        'err'
-      );
-      return;
-    }
-
-    const m = parsePrometheusMetrics(text);
-    const valOrDash = (key) => (Number.isFinite(m[key]) ? String(m[key]) : '-');
-    $('mBoundRooms').textContent = valOrDash('p2pweb_bound_rooms');
-    $('mOnlineRooms').textContent = valOrDash('p2pweb_online_rooms');
-    $('mStaticRooms').textContent = valOrDash('p2pweb_static_rooms');
-    $('mSigClients').textContent = valOrDash('p2pweb_signaling_clients');
-    $('mStaticReqs').textContent = valOrDash('p2pweb_http_static_requests_total');
-    $('mHostRegs').textContent = valOrDash('p2pweb_host_registrations_total');
-    $('mUploads').textContent = valOrDash('p2pweb_bundle_uploads_total');
-    $('mRateLimited').textContent = valOrDash('p2pweb_rate_limited_total');
-    $('rawMetricsPre').textContent = text;
-    setNotice(statusBox, `指标刷新成功（共解析 ${Object.keys(m).length} 项）`, 'ok');
-  } catch (err) {
-    setNotice(statusBox, `读取 /_p2p/metrics 异常: ${err.message}`, 'err');
+    detail.textContent = `请求 ${endpoints.httpBase}/_p2p/health 失败: ${err.message}`;
   }
 }
 
-function saveTokenPreference() {
-  const token = $('metricsTokenInput').value;
-  sessionStorage.setItem(SESSION_TOKEN_KEY, token);
-  if ($('rememberTokenChk').checked) {
-    localStorage.setItem(STORAGE_TOKEN_PERSIST_KEY, token);
-  } else {
-    localStorage.removeItem(STORAGE_TOKEN_PERSIST_KEY);
-  }
-}
-
-function appendPublishLog(line) {
-  const pre = $('publishLogPre');
-  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  pre.textContent += (pre.textContent === '等待操作...' ? '' : '\n') + `[${ts}] ${line}`;
-  pre.scrollTop = pre.scrollHeight;
-}
-
-async function loadPublishKeyFromText(pemText) {
-  const notice = $('publishKeyNotice');
+async function parseKeyIntoSlot(pemText, slotName, noticeId, labelPrefix) {
+  const notice = $(noticeId);
   try {
     const parsed = await parsePrivateKeyPEM(pemText);
-    state.activePublishKey = parsed;
-    setNotice(notice, `密钥就绪 (${parsed.format}) · host_id = ${parsed.hostId}`, 'ok');
+    state[slotName] = parsed;
+    setNotice(notice, `密钥就绪 (${parsed.format}) · ${labelPrefix} = ${parsed.hostId}`, 'ok');
+    return parsed;
   } catch (err) {
-    state.activePublishKey = null;
+    state[slotName] = null;
     setNotice(notice, err.message, 'err');
+    return null;
+  }
+}
+
+async function postAdminRequest(url, payload) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const msg = data && data.code ? `[${data.code}] ${data.message}` : `HTTP ${res.status}: ${text}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function renderAdminRoomsList(rooms) {
+  const grid = $('adminRoomsGrid');
+  grid.replaceChildren();
+
+  if (!state.activeAdminKey) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = '请先在上方加载管理员私钥，然后签名拉取 Room 列表。';
+    grid.appendChild(p);
+    return;
+  }
+
+  if (!Array.isArray(rooms) || rooms.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = '当前 Server 尚未绑定任何 Room。';
+    grid.appendChild(p);
+    return;
+  }
+
+  let endpoints = null;
+  try {
+    endpoints = getEndpoints();
+  } catch {
+    endpoints = null;
+  }
+
+  for (const r of rooms) {
+    const card = document.createElement('div');
+    card.className = 'room-card';
+
+    const head = document.createElement('div');
+    head.className = 'room-head';
+
+    const domainEl = document.createElement('div');
+    domainEl.className = 'room-domain';
+    const domain = state.baseDomain || (endpoints ? inferBaseDomainFromHost(endpoints.hostname) : 'example.com');
+    domainEl.textContent = `${r.room_id}.${domain}`;
+
+    const badges = document.createElement('div');
+    badges.style.display = 'flex';
+    badges.style.gap = '6px';
+    badges.style.flexWrap = 'wrap';
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = `pill ${r.status === 'online' ? 'ok' : r.status === 'static' ? 'accent' : 'warn'}`;
+    statusBadge.textContent = r.status === 'online'
+      ? `online (${r.clients || 0})`
+      : r.status || 'offline';
+
+    const modeBadge = document.createElement('span');
+    modeBadge.className = 'pill';
+    modeBadge.textContent = `mode: ${r.mode || 'any'}`;
+
+    badges.append(statusBadge, modeBadge);
+    head.append(domainEl, badges);
+    card.appendChild(head);
+
+    const hostEl = document.createElement('div');
+    hostEl.className = 'mono muted';
+    hostEl.textContent = `host_id: ${r.host_id}`;
+    card.appendChild(hostEl);
+
+    if (r.bundle_sha256) {
+      const shaEl = document.createElement('div');
+      shaEl.className = 'mono muted';
+      shaEl.textContent = `bundle: ${r.bundle_sha256.slice(0, 16)}...`;
+      card.appendChild(shaEl);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    actions.style.marginTop = '6px';
+
+    if (endpoints) {
+      const openLink = document.createElement('a');
+      openLink.className = 'btn';
+      openLink.href = buildRoomURL(r.room_id, endpoints);
+      openLink.target = '_blank';
+      openLink.rel = 'noopener noreferrer';
+      openLink.textContent = '打开 ↗';
+      actions.appendChild(openLink);
+    }
+
+    const editBtn = document.createElement('button');
+    editBtn.className = 'btn secondary';
+    editBtn.textContent = '填充编辑';
+    editBtn.addEventListener('click', () => {
+      $('bindRoomIdInput').value = r.room_id;
+      $('bindHostIdInput').value = r.host_id;
+      $('bindModeSelect').value = r.mode || '';
+      $('bindRoomIdInput').focus();
+    });
+    actions.appendChild(editBtn);
+
+    const unbindBtn = document.createElement('button');
+    unbindBtn.className = 'btn danger';
+    unbindBtn.textContent = '解绑';
+    unbindBtn.addEventListener('click', () => {
+      $('unbindRoomIdInput').value = r.room_id;
+      handleAdminUnbind(r.room_id);
+    });
+    actions.appendChild(unbindBtn);
+
+    card.appendChild(actions);
+    grid.appendChild(card);
+  }
+}
+
+async function refreshAdminRoomsList() {
+  const notice = $('adminListNotice');
+  const btn = $('refreshRoomsBtn');
+  setNotice(notice, '');
+
+  if (!state.activeAdminKey) {
+    state.adminRooms = [];
+    renderAdminRoomsList([]);
+    btn.disabled = true;
+    return;
+  }
+
+  let endpoints;
+  try {
+    endpoints = getEndpoints();
+  } catch (err) {
+    setNotice(notice, err.message, 'err');
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signAdminList(state.activeAdminKey.privateKey, timestamp);
+    const resp = await postAdminRequest(`${endpoints.httpBase}/_p2p/admin/rooms/list`, {
+      timestamp,
+      signature,
+    });
+    state.adminRooms = Array.isArray(resp?.rooms) ? resp.rooms : [];
+    renderAdminRoomsList(state.adminRooms);
+    setNotice(notice, `已签名拉取 ${state.adminRooms.length} 个已绑定 Room`, 'ok');
+  } catch (err) {
+    setNotice(notice, `拉取列表失败: ${err.message}`, 'err');
+  } finally {
+    btn.disabled = !state.activeAdminKey;
+  }
+}
+
+async function handleAdminBind() {
+  const notice = $('bindNotice');
+  const btn = $('bindSubmitBtn');
+  setNotice(notice, '');
+
+  if (!state.activeAdminKey) {
+    setNotice(notice, '请先加载并解析管理员私钥 PEM', 'err');
+    return;
+  }
+
+  let endpoints;
+  try {
+    endpoints = getEndpoints();
+  } catch (err) {
+    setNotice(notice, err.message, 'err');
+    return;
+  }
+
+  const roomCheck = validateRoomId($('bindRoomIdInput').value);
+  if (!roomCheck.valid) {
+    setNotice(notice, roomCheck.reason, 'err');
+    return;
+  }
+  const hostId = $('bindHostIdInput').value.trim().toLowerCase();
+  if (!isValidHostID(hostId)) {
+    setNotice(notice, 'host_id 必须为 66 位压缩 P-256 公钥十六进制（02/03 开头）', 'err');
+    return;
+  }
+  const modeCheck = validateRoomMode($('bindModeSelect').value);
+  if (!modeCheck.valid) {
+    setNotice(notice, modeCheck.reason, 'err');
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signAdminBind(
+      state.activeAdminKey.privateKey,
+      roomCheck.roomId,
+      hostId,
+      modeCheck.mode,
+      timestamp
+    );
+    const resp = await postAdminRequest(`${endpoints.httpBase}/_p2p/admin/rooms`, {
+      room_id: roomCheck.roomId,
+      host_id: hostId,
+      mode: modeCheck.mode,
+      timestamp,
+      signature,
+    });
+    const modeDesc = resp.mode || 'any';
+    const msg = `绑定成功：room="${resp.room_id}", host_id=${resp.host_id}, mode=${modeDesc}`;
+    setNotice(notice, msg, 'ok');
+    appendLog('adminLogPre', '等待管理员操作...', msg);
+    await refreshAdminRoomsList();
+  } catch (err) {
+    const msg = `绑定失败: ${err.message}`;
+    setNotice(notice, msg, 'err');
+    appendLog('adminLogPre', '等待管理员操作...', msg);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleAdminUnbind(overrideRoomId = '') {
+  const notice = $('unbindNotice');
+  const btn = $('unbindSubmitBtn');
+  setNotice(notice, '');
+
+  if (!state.activeAdminKey) {
+    setNotice(notice, '请先加载并解析管理员私钥 PEM', 'err');
+    return;
+  }
+
+  let endpoints;
+  try {
+    endpoints = getEndpoints();
+  } catch (err) {
+    setNotice(notice, err.message, 'err');
+    return;
+  }
+
+  const rawRoom = typeof overrideRoomId === 'string' && overrideRoomId ? overrideRoomId : $('unbindRoomIdInput').value;
+  const roomCheck = validateRoomId(rawRoom);
+  if (!roomCheck.valid) {
+    setNotice(notice, roomCheck.reason, 'err');
+    return;
+  }
+  if (typeof overrideRoomId === 'string' && overrideRoomId && typeof window.confirm === 'function') {
+    if (!window.confirm(`确定解绑 Room "${roomCheck.roomId}" 吗？解绑后其访问和 Host 注册将被立即吊销。`)) {
+      return;
+    }
+  }
+
+  btn.disabled = true;
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signAdminUnbind(
+      state.activeAdminKey.privateKey,
+      roomCheck.roomId,
+      timestamp
+    );
+    const resp = await postAdminRequest(`${endpoints.httpBase}/_p2p/admin/rooms/unbind`, {
+      room_id: roomCheck.roomId,
+      timestamp,
+      signature,
+    });
+    const msg = `解绑成功：room="${resp.room_id}" 已移除`;
+    setNotice(notice, msg, 'ok');
+    appendLog('adminLogPre', '等待管理员操作...', msg);
+    await refreshAdminRoomsList();
+  } catch (err) {
+    const msg = `解绑失败: ${err.message}`;
+    setNotice(notice, msg, 'err');
+    appendLog('adminLogPre', '等待管理员操作...', msg);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -371,7 +462,15 @@ async function handlePackAndPublish() {
   setNotice(resultNotice, '');
 
   if (!state.activePublishKey) {
-    setNotice(resultNotice, '请先加载并解析房间私钥 PEM（或前往“P-256 密钥工坊”生成）', 'err');
+    setNotice(resultNotice, '请先加载并解析 Host 私钥 PEM（或前往“P-256 密钥工坊”生成）', 'err');
+    return;
+  }
+
+  let endpoints;
+  try {
+    endpoints = getEndpoints();
+  } catch (err) {
+    setNotice(resultNotice, err.message, 'err');
     return;
   }
 
@@ -395,13 +494,12 @@ async function handlePackAndPublish() {
   try {
     const packed = await buildDeterministicZip(rawEntries);
     $('publishBundleInfo').textContent = `${packed.fileCount} 文件 · ${packed.zipSize} bytes · sha256=${packed.sha256Hex.slice(0, 12)}...`;
-    appendPublishLog(`确定性 Zip 打包完成：${packed.fileCount} 文件，${packed.zipSize} 字节，SHA-256 = ${packed.sha256Hex}`);
+    appendLog('publishLogPre', '等待操作...', `确定性 Zip 打包完成：${packed.fileCount} 文件，${packed.zipSize} 字节，SHA-256 = ${packed.sha256Hex}`);
 
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = await signRegistration(state.activePublishKey.privateKey, packed.sha256Hex, timestamp);
-    const wsProto = window.location.protocol === 'http:' ? 'ws:' : 'wss:';
-    const wsURL = `${wsProto}//${window.location.host}/_p2p/host/register`;
-    appendPublishLog(`连接 ${wsURL} 发起 P-256 静态模式签名注册...`);
+    const wsURL = `${endpoints.wsBase}/_p2p/host/register`;
+    appendLog('publishLogPre', '等待操作...', `连接 ${wsURL} 发起 P-256 静态模式签名注册...`);
 
     const regResult = await new Promise((resolve, reject) => {
       const ws = new WebSocket(wsURL);
@@ -456,9 +554,10 @@ async function handlePackAndPublish() {
             finishErr(new Error(`非法的 upload_url: ${uploadPath}`));
             return;
           }
-          appendPublishLog(`Server 缓存未命中，正在上传 Zip 至 ${uploadPath}...`);
+          const uploadFullURL = `${endpoints.httpBase}${uploadPath}`;
+          appendLog('publishLogPre', '等待操作...', `Server 缓存未命中，正在上传 Zip 至 ${uploadFullURL}...`);
           try {
-            const upRes = await fetch(uploadPath, {
+            const upRes = await fetch(uploadFullURL, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/zip',
@@ -471,7 +570,7 @@ async function handlePackAndPublish() {
               finishErr(new Error(`上传失败 HTTP ${upRes.status}: ${errTxt}`));
               return;
             }
-            appendPublishLog('前端 Zip 上传校验成功，等待 Server 持久化确认...');
+            appendLog('publishLogPre', '等待操作...', '前端 Zip 上传校验成功，等待 Server 持久化确认...');
           } catch (upErr) {
             finishErr(upErr);
           }
@@ -490,30 +589,11 @@ async function handlePackAndPublish() {
       });
     });
 
-    const roomURL = buildRoomURL(regResult.room_id);
-    appendPublishLog(`发布成功！Room "${regResult.room_id}" 已在 static 模式持久化（无需保活），访问地址: ${roomURL}`);
+    const roomURL = buildRoomURL(regResult.room_id, endpoints);
+    appendLog('publishLogPre', '等待操作...', `发布成功！Room "${regResult.room_id}" 已在 static 模式持久化（无需保活），访问地址: ${roomURL}`);
     setNotice(resultNotice, `发布成功！Room "${regResult.room_id}" 已持久化上线（${roomURL}）`, 'ok');
-
-    // Sync bookmark entry in local directory.
-    const existing = state.rooms.find((r) => r.roomId === regResult.room_id);
-    if (existing) {
-      existing.mode = 'static';
-      existing.hostId = state.activePublishKey.hostId;
-      existing.staticDir = '';
-    } else {
-      state.rooms.push({
-        roomId: regResult.room_id,
-        mode: 'static',
-        hostId: state.activePublishKey.hostId,
-        staticDir: '',
-        note: '由管理控制台浏览器发布',
-      });
-    }
-    persistRooms();
-    renderRooms();
-    refreshHealthAndMetrics();
   } catch (err) {
-    appendPublishLog(`发布失败: ${err.message}`);
+    appendLog('publishLogPre', '等待操作...', `发布失败: ${err.message}`);
     setNotice(resultNotice, err.message, 'err');
   } finally {
     btn.disabled = false;
@@ -532,18 +612,30 @@ function downloadTextFile(filename, content) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function updateGeneratedRoomsSnippet() {
+function updateGeneratedCliSnippet() {
   const kp = state.lastGeneratedKey;
   if (!kp) return;
   const rawRoom = validateRoomId($('genSampleRoomName').value);
-  const roomName = rawRoom.valid ? rawRoom.roomId : 'my-static-app';
-  const snippet = {
-    [roomName]: {
-      host_id: kp.hostId,
-      mode: 'static',
-    },
-  };
-  $('genRoomsSnippet').textContent = JSON.stringify(snippet, null, 2);
+  const roomName = rawRoom.valid ? rawRoom.roomId : 'my-app';
+  let serverAddr = 'http://127.0.0.1:8080';
+  try {
+    serverAddr = getEndpoints().httpBase;
+  } catch {
+    // Keep fallback placeholder.
+  }
+  const domain = state.baseDomain || 'example.com';
+  const lines = [
+    '# 方案 A：作为 Server 管理员公钥启动 bifrost_server',
+    `./bin/bifrost_server -listen :8080 -base-domain ${domain} -admin-pubkey ${kp.hostId} -cache-dir ./data/bundles`,
+    '',
+    '# 方案 B：作为 Host 密钥，先请求管理员动态绑定 Room',
+    `./bin/host bind -admin-key ./admin.key -server ${serverAddr} -room ${roomName} -host-id ${kp.hostId}`,
+    '',
+    '# 然后启动 Host 或一次性发布静态前端',
+    `./bin/host publish -key ./${roomName}.key -server ${serverAddr} -web-dir ./dist`,
+    `./bin/host run -key ./${roomName}.key -server ${serverAddr} -web-dir ./web`,
+  ];
+  $('genCliSnippet').textContent = lines.join('\n');
 }
 
 function initEventListeners() {
@@ -552,118 +644,72 @@ function initEventListeners() {
   });
   window.addEventListener('popstate', syncTabFromPath);
 
+  $('serverUrlInput').addEventListener('change', (e) => {
+    const val = e.target.value.trim().replace(/\/+$/, '');
+    if (val) {
+      state.serverUrl = val;
+      localStorage.setItem(STORAGE_SERVER_URL_KEY, val);
+      updateGeneratedCliSnippet();
+      checkServerHealth();
+      if (state.activeAdminKey) refreshAdminRoomsList();
+    }
+  });
+
   $('baseDomainInput').addEventListener('change', (e) => {
-    const v = e.target.value.trim().toLowerCase().replace(/^\.+/, '');
-    if (v) {
-      state.baseDomain = v;
-      localStorage.setItem(STORAGE_DOMAIN_KEY, v);
-      renderRooms();
+    const val = e.target.value.trim().toLowerCase().replace(/^\.+/, '');
+    if (val) {
+      state.baseDomain = val;
+      localStorage.setItem(STORAGE_DOMAIN_KEY, val);
+      updateGeneratedCliSnippet();
+      renderAdminRoomsList(state.adminRooms);
     }
   });
 
-  $('metricsTokenInput').addEventListener('input', saveTokenPreference);
-  $('rememberTokenChk').addEventListener('change', saveTokenPreference);
-  $('refreshMetricsBtn').addEventListener('click', refreshHealthAndMetrics);
-  $('autoRefreshChk').addEventListener('change', (e) => {
-    if (state.autoRefreshTimer) {
-      clearInterval(state.autoRefreshTimer);
-      state.autoRefreshTimer = null;
-    }
-    if (e.target.checked) {
-      state.autoRefreshTimer = setInterval(refreshHealthAndMetrics, 5000);
-    }
-  });
+  $('checkHealthBtn').addEventListener('click', checkServerHealth);
+  $('refreshRoomsBtn').addEventListener('click', refreshAdminRoomsList);
 
-  $('newRoomMode').addEventListener('change', updateRoomModeInputs);
-  $('saveRoomBtn').addEventListener('click', () => {
-    const notice = $('roomFormNotice');
-    const idCheck = validateRoomId($('newRoomId').value);
-    if (!idCheck.valid) {
-      setNotice(notice, idCheck.reason, 'err');
-      return;
-    }
-    const mode = $('newRoomMode').value;
-    const hostId = $('newRoomHostId').value.trim().toLowerCase();
-    const staticDir = $('newRoomStaticDir').value.trim();
-    const note = $('newRoomNote').value.trim();
-
-    if (mode === 'static_dir') {
-      if (!staticDir) {
-        setNotice(notice, 'static_dir 模式必须填写目录路径', 'err');
-        return;
-      }
-    } else if (hostId && !isValidHostID(hostId)) {
-      setNotice(notice, 'host_id 必须为空（仅书签）或 66 位压缩 P-256 公钥十六进制', 'err');
-      return;
-    }
-
-    const entry = {
-      roomId: idCheck.roomId,
-      mode,
-      hostId: mode === 'static_dir' ? '' : hostId,
-      staticDir: mode === 'static_dir' ? staticDir : '',
-      note,
-    };
-    const idx = state.rooms.findIndex((r) => r.roomId === entry.roomId);
-    if (idx >= 0) state.rooms[idx] = entry;
-    else state.rooms.push(entry);
-
-    persistRooms();
-    renderRooms();
-    setNotice(notice, `已保存 Room "${entry.roomId}"`, 'ok');
-  });
-
-  $('loadDefaultsBtn').addEventListener('click', () => {
-    localStorage.removeItem(STORAGE_ROOMS_KEY);
-    state.rooms = loadRooms();
-    renderRooms();
-  });
-
-  $('importRoomsFile').addEventListener('change', async (e) => {
+  $('adminKeyFile').addEventListener('change', async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    $('roomsJsonEditor').value = await f.text();
+    const text = await f.text();
+    $('adminKeyPem').value = text;
+    const parsed = await parseKeyIntoSlot(text, 'activeAdminKey', 'adminKeyNotice', 'admin_pubkey');
+    $('refreshRoomsBtn').disabled = !parsed;
+    if (parsed) await refreshAdminRoomsList();
+    else renderAdminRoomsList([]);
   });
 
-  $('parseRoomsBtn').addEventListener('click', () => {
-    const notice = $('roomsJsonNotice');
-    const parsed = parseRoomsJson($('roomsJsonEditor').value);
-    if (parsed.errors.length > 0) {
-      setNotice(notice, parsed.errors.join('；'), 'err');
-      return;
-    }
-    // Preserve local display notes for matching rooms.
-    const oldNotes = new Map(state.rooms.map((r) => [r.roomId, r.note]));
-    state.rooms = parsed.rooms.map((r) => ({ ...r, note: oldNotes.get(r.roomId) || '' }));
-    persistRooms();
-    renderRooms();
-    setNotice(notice, `成功校验并导入 ${state.rooms.length} 个 Room`, 'ok');
+  $('parseAdminKeyBtn').addEventListener('click', async () => {
+    const parsed = await parseKeyIntoSlot($('adminKeyPem').value, 'activeAdminKey', 'adminKeyNotice', 'admin_pubkey');
+    $('refreshRoomsBtn').disabled = !parsed;
+    if (parsed) await refreshAdminRoomsList();
+    else renderAdminRoomsList([]);
   });
 
-  $('copyRoomsBtn').addEventListener('click', async () => {
-    const notice = $('roomsJsonNotice');
-    try {
-      await navigator.clipboard.writeText($('roomsJsonEditor').value);
-      setNotice(notice, '已复制 rooms.json 到剪贴板', 'ok');
-    } catch {
-      setNotice(notice, '剪贴板复制失败，请手动复制下方 JSON 内容', 'err');
-    }
+  $('clearAdminKeyBtn').addEventListener('click', () => {
+    state.activeAdminKey = null;
+    state.adminRooms = [];
+    $('adminKeyPem').value = '';
+    $('adminKeyFile').value = '';
+    $('refreshRoomsBtn').disabled = true;
+    setNotice($('adminKeyNotice'), '已清除内存中的管理员私钥', '');
+    setNotice($('adminListNotice'), '');
+    renderAdminRoomsList([]);
   });
 
-  $('downloadRoomsBtn').addEventListener('click', () => {
-    downloadTextFile('rooms.json', $('roomsJsonEditor').value + '\n');
-  });
+  $('bindSubmitBtn').addEventListener('click', handleAdminBind);
+  $('unbindSubmitBtn').addEventListener('click', () => handleAdminUnbind(''));
 
   $('publishKeyFile').addEventListener('change', async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const text = await f.text();
     $('publishKeyPem').value = text;
-    await loadPublishKeyFromText(text);
+    await parseKeyIntoSlot(text, 'activePublishKey', 'publishKeyNotice', 'host_id');
   });
 
   $('parsePublishKeyBtn').addEventListener('click', async () => {
-    await loadPublishKeyFromText($('publishKeyPem').value);
+    await parseKeyIntoSlot($('publishKeyPem').value, 'activePublishKey', 'publishKeyNotice', 'host_id');
   });
 
   $('clearPublishKeyBtn').addEventListener('click', () => {
@@ -709,14 +755,15 @@ function initEventListeners() {
       $('copyHostIdBtn').disabled = false;
       $('downloadSec1Btn').disabled = false;
       $('downloadPkcs8Btn').disabled = false;
+      $('useAsAdminKeyBtn').disabled = false;
       $('useForPublishBtn').disabled = false;
-      updateGeneratedRoomsSnippet();
+      updateGeneratedCliSnippet();
     } catch (err) {
-      $('genRoomsSnippet').textContent = `生成失败: ${err.message}`;
+      $('genCliSnippet').textContent = `生成失败: ${err.message}`;
     }
   });
 
-  $('genSampleRoomName').addEventListener('input', updateGeneratedRoomsSnippet);
+  $('genSampleRoomName').addEventListener('input', updateGeneratedCliSnippet);
 
   $('copyHostIdBtn').addEventListener('click', async () => {
     if (!state.lastGeneratedKey) return;
@@ -745,34 +792,33 @@ function initEventListeners() {
     downloadTextFile(fname, state.lastGeneratedKey.pkcs8Pem);
   });
 
+  $('useAsAdminKeyBtn').addEventListener('click', async () => {
+    if (!state.lastGeneratedKey) return;
+    $('adminKeyPem').value = state.lastGeneratedKey.sec1Pem;
+    const parsed = await parseKeyIntoSlot(state.lastGeneratedKey.sec1Pem, 'activeAdminKey', 'adminKeyNotice', 'admin_pubkey');
+    $('refreshRoomsBtn').disabled = !parsed;
+    switchTab('bind');
+    if (parsed) await refreshAdminRoomsList();
+  });
+
   $('useForPublishBtn').addEventListener('click', async () => {
     if (!state.lastGeneratedKey) return;
     $('publishKeyPem').value = state.lastGeneratedKey.sec1Pem;
-    await loadPublishKeyFromText(state.lastGeneratedKey.sec1Pem);
+    await parseKeyIntoSlot(state.lastGeneratedKey.sec1Pem, 'activePublishKey', 'publishKeyNotice', 'host_id');
     switchTab('publish');
   });
 }
 
 function boot() {
-  state.baseDomain = inferBaseDomain(window.location.hostname);
+  state.serverUrl = defaultServerUrl();
+  state.baseDomain = defaultBaseDomain(state.serverUrl);
+  $('serverUrlInput').value = state.serverUrl;
   $('baseDomainInput').value = state.baseDomain;
-
-  const persistedTok = localStorage.getItem(STORAGE_TOKEN_PERSIST_KEY);
-  const sessionTok = sessionStorage.getItem(SESSION_TOKEN_KEY);
-  if (persistedTok) {
-    $('metricsTokenInput').value = persistedTok;
-    $('rememberTokenChk').checked = true;
-  } else if (sessionTok) {
-    $('metricsTokenInput').value = sessionTok;
-  }
-
   $('publishInlineHtml').value = DEFAULT_INLINE_HTML;
-  state.rooms = loadRooms();
-  renderRooms();
-  updateRoomModeInputs();
+
   initEventListeners();
   syncTabFromPath();
-  refreshHealthAndMetrics();
+  checkServerHealth();
 }
 
 boot();

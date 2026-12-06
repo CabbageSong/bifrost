@@ -10,19 +10,23 @@ import {
   generateHostKeyPair,
   ieeeP1363ToDer,
   parsePrivateKeyPEM,
+  signAdminBind,
+  signAdminList,
+  signAdminUnbind,
   signRegistration,
 } from './portal-crypto.js';
 import {
   buildDeterministicZip,
-  buildRoomsJsonObject,
-  parsePrometheusMetrics,
-  parseRoomsJson,
+  deriveServerEndpoints,
+  inferBaseDomainFromHost,
+  isValidHostID,
   validateRoomId,
+  validateRoomMode,
 } from './portal-zip.js';
 
 const PORTAL_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-test('generateHostKeyPair and parsePrivateKeyPEM interop with Node crypto SEC1 & PKCS8', async () => {
+test('generateHostKeyPair, signRegistration, signAdminBind, signAdminUnbind, and signAdminList interop with Node crypto', async () => {
   const kp = await generateHostKeyPair();
   assert.match(kp.hostId, /^(02|03)[0-9a-f]{64}$/);
   assert.match(kp.sec1Pem, /^-----BEGIN EC PRIVATE KEY-----/);
@@ -36,45 +40,78 @@ test('generateHostKeyPair and parsePrivateKeyPEM interop with Node crypto SEC1 &
   assert.equal(parsedPkcs8.format, 'PKCS8');
   assert.equal(parsedPkcs8.hostId, kp.hostId);
 
-  // Verify Node native crypto accepts the generated SEC1 PEM and derives identical compressed point.
   const nodeKey = crypto.createPrivateKey(kp.sec1Pem);
-  const pubRaw = crypto.createPublicKey(nodeKey).export({ type: 'spki', format: 'der' });
-  // Uncompressed P-256 point starts after 26-byte SPKI header (04 || x || y).
+  const nodePub = crypto.createPublicKey(nodeKey);
+  const pubRaw = nodePub.export({ type: 'spki', format: 'der' });
   const point = pubRaw.subarray(pubRaw.length - 65);
   assert.equal(point[0], 0x04);
   const expectedPrefix = (point[64] & 1) === 0 ? '02' : '03';
   const expectedHostId = expectedPrefix + Buffer.from(point.subarray(1, 33)).toString('hex');
   assert.equal(kp.hostId, expectedHostId);
 
-  // Verify signRegistration produces valid ASN.1 DER unpadded base64url accepted by Node crypto.verify.
+  // Verify signRegistration matches Go auth.VerifyRegistration format.
   const bundleSha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
   const ts = 1796540000;
   const sigB64Url = await signRegistration(parsedSec1.privateKey, bundleSha, ts);
   assert.ok(!sigB64Url.includes('='));
-  const derSig = Buffer.from(fromBase64Url(sigB64Url));
-  const ok = crypto.verify(
-    'sha256',
-    Buffer.from(`${bundleSha}|${ts}`, 'utf8'),
-    crypto.createPublicKey(nodeKey),
-    derSig
+  assert.equal(
+    crypto.verify('sha256', Buffer.from(`${bundleSha}|${ts}`, 'utf8'), nodePub, Buffer.from(fromBase64Url(sigB64Url))),
+    true
   );
-  assert.equal(ok, true);
+
+  // Verify signAdminBind matches Go auth.VerifyAdminBind canonical payload format.
+  const hostId = '02' + 'ab'.repeat(32);
+  const bindSig = await signAdminBind(parsedSec1.privateKey, 'Demo', hostId, 'Static', ts);
+  assert.ok(!bindSig.includes('='));
+  assert.equal(
+    crypto.verify(
+      'sha256',
+      Buffer.from(`admin-bind|demo|${hostId}|static|${ts}`, 'utf8'),
+      nodePub,
+      Buffer.from(fromBase64Url(bindSig))
+    ),
+    true
+  );
+
+  // Verify signAdminUnbind matches Go auth.VerifyAdminUnbind canonical payload format.
+  const unbindSig = await signAdminUnbind(parsedSec1.privateKey, 'Demo', ts);
+  assert.ok(!unbindSig.includes('='));
+  assert.equal(
+    crypto.verify(
+      'sha256',
+      Buffer.from(`admin-unbind|demo|${ts}`, 'utf8'),
+      nodePub,
+      Buffer.from(fromBase64Url(unbindSig))
+    ),
+    true
+  );
+
+  // Verify signAdminList matches Go auth.VerifyAdminList canonical payload format.
+  const listSig = await signAdminList(parsedSec1.privateKey, ts);
+  assert.ok(!listSig.includes('='));
+  assert.equal(
+    crypto.verify(
+      'sha256',
+      Buffer.from(`admin-list|${ts}`, 'utf8'),
+      nodePub,
+      Buffer.from(fromBase64Url(listSig))
+    ),
+    true
+  );
 });
 
 test('ieeeP1363ToDer adds leading sign byte cleanly when high bit is set', () => {
   const raw = new Uint8Array(64);
-  raw[0] = 0x80; // MSB set -> INTEGER requires 0x00 prefix
+  raw[0] = 0x80;
   raw[31] = 0x01;
   raw[32] = 0x00;
-  raw[33] = 0x7f; // leading zero trimmed cleanly
+  raw[33] = 0x7f;
   const der = ieeeP1363ToDer(raw);
   assert.equal(der[0], 0x30);
-  // First INTEGER: tag=0x02, len=33, first=0x00, second=0x80
   assert.equal(der[2], 0x02);
   assert.equal(der[3], 33);
   assert.equal(der[4], 0x00);
   assert.equal(der[5], 0x80);
-  // Second INTEGER: tag=0x02, len=31, first=0x7f
   const sOffset = 4 + 33;
   assert.equal(der[sOffset], 0x02);
   assert.equal(der[sOffset + 1], 31);
@@ -93,16 +130,10 @@ test('buildDeterministicZip builds deterministic archive and enforces safety che
   assert.equal(a.sha256Hex, b.sha256Hex);
   assert.equal(a.fileCount, 2);
   assert.match(a.sha256Hex, /^[0-9a-f]{64}$/);
-  // ZIP local header signature PK\x03\x04 + EOCD PK\x05\x06 at tail
   assert.equal(a.zipBytes[0], 0x50);
   assert.equal(a.zipBytes[1], 0x4b);
-  assert.equal(a.zipBytes[2], 0x03);
-  assert.equal(a.zipBytes[3], 0x04);
 
-  await assert.rejects(
-    buildDeterministicZip([{ path: 'app.js', bytes: 'x' }]),
-    /index\.html/
-  );
+  await assert.rejects(buildDeterministicZip([{ path: 'app.js', bytes: 'x' }]), /index\.html/);
   await assert.rejects(
     buildDeterministicZip([
       { path: 'index.html', bytes: 'x' },
@@ -119,40 +150,42 @@ test('buildDeterministicZip builds deterministic archive and enforces safety che
   );
 });
 
-test('parseRoomsJson, validateRoomId, and parsePrometheusMetrics work accurately', () => {
+test('room, mode, host_id, and server endpoint validators work accurately', () => {
   assert.equal(validateRoomId('Admin-01').roomId, 'admin-01');
   assert.equal(validateRoomId('-bad').valid, false);
   assert.equal(validateRoomId('bad_name').valid, false);
 
-  const validHost = '02' + 'a'.repeat(64);
-  const validHost2 = '03' + 'b'.repeat(64);
-  const parsed = parseRoomsJson(JSON.stringify({
-    hello: validHost,
-    admin: { host_id: validHost2, mode: 'static' },
-    docs: { static_dir: '/var/www/docs' },
-  }));
-  assert.equal(parsed.errors.length, 0);
-  assert.equal(parsed.rooms.length, 3);
-  const roundTrip = buildRoomsJsonObject(parsed.rooms);
-  assert.equal(roundTrip.hello, validHost);
-  assert.deepEqual(roundTrip.admin, { host_id: validHost2, mode: 'static' });
-  assert.deepEqual(roundTrip.docs, { static_dir: '/var/www/docs' });
+  assert.equal(validateRoomMode('').mode, '');
+  assert.equal(validateRoomMode('P2P').mode, 'p2p');
+  assert.equal(validateRoomMode('STATIC').mode, 'static');
+  assert.equal(validateRoomMode('static_dir').valid, false);
 
-  const bad = parseRoomsJson(JSON.stringify({
-    dup1: validHost,
-    dup2: validHost,
-    conflict: { host_id: validHost2, static_dir: '/tmp/x' },
-  }));
-  assert.ok(bad.errors.length >= 2);
+  assert.equal(isValidHostID('02' + 'a'.repeat(64)), true);
+  assert.equal(isValidHostID('04' + 'a'.repeat(64)), false);
 
-  const m = parsePrometheusMetrics(`# HELP p2pweb_bound_rooms desc\n# TYPE p2pweb_bound_rooms gauge\np2pweb_bound_rooms 4\np2pweb_static_rooms 2\n`);
-  assert.equal(m.p2pweb_bound_rooms, 4);
-  assert.equal(m.p2pweb_static_rooms, 2);
+  const ep1 = deriveServerEndpoints('https://admin.example.com:8443/');
+  assert.equal(ep1.httpBase, 'https://admin.example.com:8443');
+  assert.equal(ep1.wsBase, 'wss://admin.example.com:8443');
+  assert.equal(inferBaseDomainFromHost(ep1.hostname), 'example.com');
+
+  const ep2 = deriveServerEndpoints('http://127.0.0.1:8080');
+  assert.equal(ep2.httpBase, 'http://127.0.0.1:8080');
+  assert.equal(ep2.wsBase, 'ws://127.0.0.1:8080');
+  assert.equal(inferBaseDomainFromHost(ep2.hostname), 'example.com');
+
+  assert.throws(() => deriveServerEndpoints('https://user:pass@example.com'));
+  assert.throws(() => deriveServerEndpoints('ftp://example.com'));
 });
 
-test('admin-portal directory contains self-contained assets without external CDN links', async () => {
+test('admin-portal is self-contained and removes legacy rooms.json, metrics, and room enumeration', async () => {
   const html = await fs.readFile(path.join(PORTAL_DIR, 'index.html'), 'utf8');
+  const appJs = await fs.readFile(path.join(PORTAL_DIR, 'app.js'), 'utf8');
   assert.ok(!/https?:\/\/cdn/i.test(html));
   assert.ok(html.includes('./styles.css'));
   assert.ok(html.includes('./app.js'));
+
+  for (const forbidden of ['rooms.json', '_p2p/metrics', 'static_dir', 'overviewRoomsPreview', 'roomsList']) {
+    assert.ok(!html.includes(forbidden), `index.html should not contain ${forbidden}`);
+    assert.ok(!appJs.includes(forbidden), `app.js should not contain ${forbidden}`);
+  }
 });

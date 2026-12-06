@@ -379,3 +379,98 @@ func TestHostPublishOneShotAndReusesCache(t *testing.T) {
 		t.Fatalf("expected errPermanentServerError on mode mismatch, got %v", pubP2PErr)
 	}
 }
+
+func TestHostAdminBindListAndUnbindEndToEnd(t *testing.T) {
+	adminKey, _ := auth.GenerateKey()
+	adminPub := auth.EncodeHostID(&adminKey.PublicKey)
+
+	hostKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&hostKey.PublicKey)
+
+	cacheDir := t.TempDir()
+	rooms, err := room.NewManager(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rooms.SetBindingsFile(filepath.Join(cacheDir, "rooms_bindings.json"))
+	rooms.SetStateFile(filepath.Join(cacheDir, "static_rooms.json"))
+
+	store, err := bundle.NewStore(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := server.New(server.Config{
+		BaseDomain:       "example.com",
+		AdminPubKey:      adminPub,
+		DisableRateLimit: true,
+		Logger:           log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+
+	// 1. Admin binds "portal" in static mode.
+	bindResp, err := adminBindRoom(ctx, adminKey, ts.URL, "Portal", hostID, protocol.RoomModeStatic)
+	if err != nil {
+		t.Fatalf("adminBindRoom failed: %v", err)
+	}
+	if bindResp.Status != "bound" || bindResp.RoomID != "portal" || bindResp.HostID != hostID || bindResp.Mode != protocol.RoomModeStatic {
+		t.Fatalf("unexpected bindResp: %+v", bindResp)
+	}
+
+	// 2. Host can now publish static bundle to "portal".
+	wsBase, httpBase, err := deriveURLs(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webDir := filepath.Join("..", "..", "examples", "static-local")
+	zipBytes, bundleSHA, err := bundle.PackDir(webDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotRoom string
+	if _, err := runSingleSession(ctx, hostLoopConfig{
+		privKey:   hostKey,
+		hostID:    hostID,
+		wsBase:    wsBase,
+		httpBase:  httpBase,
+		zipBytes:  zipBytes,
+		bundleSHA: bundleSHA,
+		mode:      protocol.RoomModeStatic,
+		oneShot:   true,
+		logger:    log.New(io.Discard, "", 0),
+		onRegistered: func(r string) {
+			gotRoom = r
+		},
+	}); err != nil {
+		t.Fatalf("host publish after adminBindRoom failed: %v", err)
+	}
+	if gotRoom != "portal" {
+		t.Fatalf("expected published room 'portal', got %q", gotRoom)
+	}
+
+	// 2b. Admin lists bound rooms and observes "portal" in static mode.
+	listResp, err := adminListRooms(ctx, adminKey, ts.URL)
+	if err != nil {
+		t.Fatalf("adminListRooms failed: %v", err)
+	}
+	if len(listResp.Rooms) != 1 || listResp.Rooms[0].RoomID != "portal" || listResp.Rooms[0].Status != "static" || listResp.Rooms[0].BundleSHA256 != bundleSHA {
+		t.Fatalf("unexpected adminListRooms result: %+v", listResp.Rooms)
+	}
+
+	// 3. Admin unbinds "portal".
+	unbindResp, err := adminUnbindRoom(ctx, adminKey, ts.URL, "portal")
+	if err != nil {
+		t.Fatalf("adminUnbindRoom failed: %v", err)
+	}
+	if unbindResp.Status != "unbound" || unbindResp.RoomID != "portal" {
+		t.Fatalf("unexpected unbindResp: %+v", unbindResp)
+	}
+
+	// 4. Subsequent unbind returns 404 ROOM_NOT_FOUND error.
+	if _, err := adminUnbindRoom(ctx, adminKey, ts.URL, "portal"); err == nil || !strings.Contains(err.Error(), protocol.ErrCodeRoomNotFound) {
+		t.Fatalf("expected ROOM_NOT_FOUND error on second unbind, got %v", err)
+	}
+}

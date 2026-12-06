@@ -181,110 +181,49 @@ export function isValidHostID(raw) {
   return /^(02|03)[0-9a-f]{64}$/.test(String(raw || '').trim().toLowerCase());
 }
 
-export function parseRoomsJson(rawText) {
-  let obj;
+export function validateRoomMode(raw) {
+  const mode = String(raw || '').trim().toLowerCase();
+  if (mode !== '' && mode !== 'p2p' && mode !== 'static') {
+    return { valid: false, mode, reason: 'mode 仅支持空值（不限制）、"p2p" 或 "static"' };
+  }
+  return { valid: true, mode, reason: '' };
+}
+
+export function deriveServerEndpoints(rawServer) {
+  const trimmed = String(rawServer || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('请填写目标 Server URL');
+  }
+  let u;
   try {
-    obj = JSON.parse(rawText);
-  } catch (err) {
-    return { rooms: [], errors: [`JSON 语法错误: ${err.message}`] };
+    u = new URL(trimmed);
+  } catch {
+    throw new Error(`非法的 Server URL: "${trimmed}"`);
   }
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    return { rooms: [], errors: ['rooms.json 顶层必须为 JSON 对象'] };
+  if (!u.host) {
+    throw new Error('Server URL 缺少主机名');
   }
-
-  const rooms = [];
-  const errors = [];
-  const seenHosts = new Map();
-
-  for (const [rawKey, rawVal] of Object.entries(obj)) {
-    const idCheck = validateRoomId(rawKey);
-    if (!idCheck.valid) {
-      errors.push(`房间 "${rawKey}": ${idCheck.reason}`);
-      continue;
-    }
-    const roomId = idCheck.roomId;
-
-    if (typeof rawVal === 'string') {
-      const hostId = rawVal.trim().toLowerCase();
-      if (!isValidHostID(hostId)) {
-        errors.push(`房间 "${roomId}": host_id 必须为 66 位压缩 P-256 公钥十六进制`);
-        continue;
-      }
-      if (seenHosts.has(hostId)) {
-        errors.push(`房间 "${roomId}": host_id 与 "${seenHosts.get(hostId)}" 重复`);
-        continue;
-      }
-      seenHosts.set(hostId, roomId);
-      rooms.push({ roomId, mode: 'flexible', hostId, staticDir: '', note: '' });
-      continue;
-    }
-
-    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
-      errors.push(`房间 "${roomId}": 配置值必须为 host_id 字符串或对象`);
-      continue;
-    }
-
-    const hostId = String(rawVal.host_id || '').trim().toLowerCase();
-    const mode = String(rawVal.mode || '').trim().toLowerCase();
-    const staticDir = String(rawVal.static_dir || '').trim();
-
-    if (staticDir) {
-      if (hostId || mode) {
-        errors.push(`房间 "${roomId}": 配置 static_dir 时不能同时设置 host_id 或 mode`);
-        continue;
-      }
-      rooms.push({ roomId, mode: 'static_dir', hostId: '', staticDir, note: '' });
-      continue;
-    }
-
-    if (!isValidHostID(hostId)) {
-      errors.push(`房间 "${roomId}": 缺少合法的 66 位 host_id`);
-      continue;
-    }
-    if (mode !== '' && mode !== 'p2p' && mode !== 'static') {
-      errors.push(`房间 "${roomId}": mode 仅支持 ""、"p2p" 或 "static"`);
-      continue;
-    }
-    if (seenHosts.has(hostId)) {
-      errors.push(`房间 "${roomId}": host_id 与 "${seenHosts.get(hostId)}" 重复`);
-      continue;
-    }
-    seenHosts.set(hostId, roomId);
-    rooms.push({
-      roomId,
-      mode: mode || 'flexible',
-      hostId,
-      staticDir: '',
-      note: '',
-    });
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error('Server URL 不能包含认证信息、Query 参数或 Hash');
   }
-
-  return { rooms, errors };
+  const proto = u.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') {
+    throw new Error(`不支持的协议 "${u.protocol}"（仅支持 http:// 或 https://）`);
+  }
+  const httpBase = `${proto}//${u.host}${u.pathname === '/' ? '' : u.pathname}`;
+  const wsProto = proto === 'http:' ? 'ws:' : 'wss:';
+  const wsBase = `${wsProto}//${u.host}${u.pathname === '/' ? '' : u.pathname}`;
+  return { httpBase, wsBase, hostname: u.hostname.toLowerCase(), port: u.port };
 }
 
-export function buildRoomsJsonObject(roomEntries) {
-  const out = {};
-  for (const r of roomEntries) {
-    if (r.mode === 'static_dir') {
-      out[r.roomId] = { static_dir: r.staticDir };
-    } else if (r.mode === 'flexible') {
-      out[r.roomId] = r.hostId;
-    } else {
-      out[r.roomId] = { host_id: r.hostId, mode: r.mode };
-    }
+export function inferBaseDomainFromHost(hostname) {
+  const host = String(hostname || '').toLowerCase().trim();
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length >= 3 && host !== '127.0.0.1' && host !== 'localhost') {
+    return parts.slice(1).join('.');
   }
-  return out;
-}
-
-export function parsePrometheusMetrics(text) {
-  const metrics = {};
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const match = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)/.exec(line);
-    if (match) {
-      metrics[match[1]] = Number(match[2]);
-    }
+  if (parts.length >= 2 && host !== '127.0.0.1' && host !== 'localhost' && !/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    return host;
   }
-  return metrics;
+  return 'example.com';
 }

@@ -329,13 +329,33 @@ export async function parsePrivateKeyPEM(pemText) {
   throw new Error(`不支持的私钥类型 "${label}"（需要 EC PRIVATE KEY 或 PRIVATE KEY）`);
 }
 
-export async function signRegistration(privateKey, bundleSha256, timestampSec) {
+async function signTextPayload(privateKey, payloadText) {
   const subtle = getCrypto().subtle;
-  const payload = new TextEncoder().encode(`${bundleSha256}|${String(timestampSec)}`);
+  const payload = new TextEncoder().encode(payloadText);
   const p1363Sig = await subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
     privateKey,
     payload
   );
   return toBase64Url(ieeeP1363ToDer(new Uint8Array(p1363Sig)));
+}
+
+export async function signRegistration(privateKey, bundleSha256, timestampSec) {
+  return signTextPayload(privateKey, `${bundleSha256}|${String(timestampSec)}`);
+}
+
+export async function signAdminBind(privateKey, roomId, hostId, mode, timestampSec) {
+  const r = String(roomId || '').trim().toLowerCase();
+  const h = String(hostId || '').trim().toLowerCase();
+  const m = String(mode || '').trim().toLowerCase();
+  return signTextPayload(privateKey, `admin-bind|${r}|${h}|${m}|${String(timestampSec)}`);
+}
+
+export async function signAdminUnbind(privateKey, roomId, timestampSec) {
+  const r = String(roomId || '').trim().toLowerCase();
+  return signTextPayload(privateKey, `admin-unbind|${r}|${String(timestampSec)}`);
+}
+
+export async function signAdminList(privateKey, timestampSec) {
+  return signTextPayload(privateKey, `admin-list|${String(timestampSec)}`);
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -140,27 +141,72 @@ func DecodeHostID(hostID string) (*ecdsa.PublicKey, error) {
 	}, nil
 }
 
-// registrationDigest builds the SHA-256 digest of "bundleSHA256|timestamp".
-func registrationDigest(bundleSHA256 string, timestamp int64) [32]byte {
-	payload := bundleSHA256 + "|" + strconv.FormatInt(timestamp, 10)
-	return sha256.Sum256([]byte(payload))
+// ParsePublicKey parses either a 66-char compressed SEC1 hex string or a SPKI PEM
+// P-256 public key and returns the parsed key along with its canonical compressed hex ID.
+func ParsePublicKey(raw string) (*ecdsa.PublicKey, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", ErrInvalidHostID
+	}
+	if strings.HasPrefix(trimmed, "-----BEGIN ") {
+		block, _ := pem.Decode([]byte(trimmed))
+		if block == nil {
+			return nil, "", errors.New("failed to decode public key PEM block")
+		}
+		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return nil, "", fmt.Errorf("parse public key PEM: %w", err)
+		}
+		pub, ok := parsed.(*ecdsa.PublicKey)
+		if !ok || pub.Curve != elliptic.P256() {
+			return nil, "", errors.New("public key is not ECDSA P-256")
+		}
+		return pub, EncodeHostID(pub), nil
+	}
+	canonical := strings.ToLower(trimmed)
+	pub, err := DecodeHostID(canonical)
+	if err != nil {
+		return nil, "", err
+	}
+	return pub, canonical, nil
 }
 
-// SignRegistration signs "bundleSHA256|timestamp" using the host's P-256 private key.
-func SignRegistration(priv *ecdsa.PrivateKey, bundleSHA256 string, timestamp int64) (string, error) {
+func normalizeField(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+func registrationPayload(bundleSHA256 string, timestamp int64) string {
+	return bundleSHA256 + "|" + strconv.FormatInt(timestamp, 10)
+}
+
+// AdminBindPayload builds the canonical payload signed by the admin key to bind a room.
+func AdminBindPayload(roomID, hostID, mode string, timestamp int64) string {
+	return "admin-bind|" + normalizeField(roomID) + "|" + normalizeField(hostID) + "|" + normalizeField(mode) + "|" + strconv.FormatInt(timestamp, 10)
+}
+
+// AdminUnbindPayload builds the canonical payload signed by the admin key to unbind a room.
+func AdminUnbindPayload(roomID string, timestamp int64) string {
+	return "admin-unbind|" + normalizeField(roomID) + "|" + strconv.FormatInt(timestamp, 10)
+}
+
+// AdminListPayload builds the canonical payload signed by the admin key to list bound rooms.
+func AdminListPayload(timestamp int64) string {
+	return "admin-list|" + strconv.FormatInt(timestamp, 10)
+}
+
+func signPayload(priv *ecdsa.PrivateKey, payload string) (string, error) {
 	if priv == nil {
 		return "", errors.New("nil private key")
 	}
-	digest := registrationDigest(bundleSHA256, timestamp)
+	digest := sha256.Sum256([]byte(payload))
 	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
 	if err != nil {
-		return "", fmt.Errorf("sign registration: %w", err)
+		return "", fmt.Errorf("sign payload: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// VerifyRegistration checks clock skew without integer overflow and verifies the P-256 ECDSA signature.
-func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+func checkClockSkew(timestamp int64, now time.Time, maxSkew time.Duration) error {
 	if maxSkew <= 0 {
 		maxSkew = DefaultMaxClockSkew
 	}
@@ -181,22 +227,66 @@ func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature 
 	if time.Duration(diffSec)*time.Second > maxSkew {
 		return ErrTimestampExpired
 	}
+	return nil
+}
 
-	pub, err := DecodeHostID(hostID)
+func verifySignedPayload(pubKeyHex, payload string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	if err := checkClockSkew(timestamp, now, maxSkew); err != nil {
+		return err
+	}
+	pub, err := DecodeHostID(strings.ToLower(strings.TrimSpace(pubKeyHex)))
 	if err != nil {
 		return err
 	}
-
 	sigBytes, err := decodeSignatureBase64URL(signature)
 	if err != nil {
 		return ErrInvalidSignature
 	}
-
-	digest := registrationDigest(bundleSHA256, timestamp)
+	digest := sha256.Sum256([]byte(payload))
 	if !ecdsa.VerifyASN1(pub, digest[:], sigBytes) {
 		return ErrInvalidSignature
 	}
 	return nil
+}
+
+// SignRegistration signs "bundleSHA256|timestamp" using the host's P-256 private key.
+func SignRegistration(priv *ecdsa.PrivateKey, bundleSHA256 string, timestamp int64) (string, error) {
+	return signPayload(priv, registrationPayload(bundleSHA256, timestamp))
+}
+
+// VerifyRegistration checks clock skew without integer overflow and verifies the host P-256 ECDSA signature.
+func VerifyRegistration(hostID, bundleSHA256 string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	return verifySignedPayload(hostID, registrationPayload(bundleSHA256, timestamp), timestamp, signature, now, maxSkew)
+}
+
+// SignAdminBind signs an admin room-binding payload using the admin P-256 private key.
+func SignAdminBind(priv *ecdsa.PrivateKey, roomID, hostID, mode string, timestamp int64) (string, error) {
+	return signPayload(priv, AdminBindPayload(roomID, hostID, mode, timestamp))
+}
+
+// VerifyAdminBind verifies clock skew and the admin P-256 ECDSA signature for a room binding request.
+func VerifyAdminBind(adminPubKeyHex, roomID, hostID, mode string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	return verifySignedPayload(adminPubKeyHex, AdminBindPayload(roomID, hostID, mode, timestamp), timestamp, signature, now, maxSkew)
+}
+
+// SignAdminUnbind signs an admin room-unbinding payload using the admin P-256 private key.
+func SignAdminUnbind(priv *ecdsa.PrivateKey, roomID string, timestamp int64) (string, error) {
+	return signPayload(priv, AdminUnbindPayload(roomID, timestamp))
+}
+
+// VerifyAdminUnbind verifies clock skew and the admin P-256 ECDSA signature for a room unbinding request.
+func VerifyAdminUnbind(adminPubKeyHex, roomID string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	return verifySignedPayload(adminPubKeyHex, AdminUnbindPayload(roomID, timestamp), timestamp, signature, now, maxSkew)
+}
+
+// SignAdminList signs an admin room-list query payload using the admin P-256 private key.
+func SignAdminList(priv *ecdsa.PrivateKey, timestamp int64) (string, error) {
+	return signPayload(priv, AdminListPayload(timestamp))
+}
+
+// VerifyAdminList verifies clock skew and the admin P-256 ECDSA signature for a room list request.
+func VerifyAdminList(adminPubKeyHex string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	return verifySignedPayload(adminPubKeyHex, AdminListPayload(timestamp), timestamp, signature, now, maxSkew)
 }
 
 func decodeSignatureBase64URL(sig string) ([]byte, error) {
@@ -230,16 +320,22 @@ func NewReplayCache(maxEntries int) *ReplayCache {
 	}
 }
 
-// CheckAndRecord returns ErrReplayDetected if the signature (or its malleable twin) was already
-// used within its validity window; otherwise it records the canonical fingerprint.
+// CheckAndRecord returns ErrReplayDetected if the host registration signature (or its malleable twin)
+// was already used within its validity window; otherwise it records the canonical fingerprint.
 func (rc *ReplayCache) CheckAndRecord(hostID, bundleSHA256 string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
+	return rc.CheckAndRecordPayload(hostID, "host-register", bundleSHA256, timestamp, signature, now, maxSkew)
+}
+
+// CheckAndRecordPayload returns ErrReplayDetected if the signature (or its malleable twin) for
+// (signerID, domain, payload, timestamp) was already used within its validity window.
+func (rc *ReplayCache) CheckAndRecordPayload(signerID, domain, payload string, timestamp int64, signature string, now time.Time, maxSkew time.Duration) error {
 	if rc == nil {
 		return nil
 	}
 	if maxSkew <= 0 {
 		maxSkew = DefaultMaxClockSkew
 	}
-	fp, err := canonicalSignatureFingerprint(hostID, bundleSHA256, timestamp, signature)
+	fp, err := canonicalSignatureFingerprint(signerID, domain, payload, timestamp, signature)
 	if err != nil {
 		return ErrInvalidSignature
 	}
@@ -284,7 +380,7 @@ func (rc *ReplayCache) CheckAndRecord(hostID, bundleSHA256 string, timestamp int
 	return nil
 }
 
-func canonicalSignatureFingerprint(hostID, bundleSHA256 string, timestamp int64, signature string) ([32]byte, error) {
+func canonicalSignatureFingerprint(signerID, domain, payload string, timestamp int64, signature string) ([32]byte, error) {
 	sigBytes, err := decodeSignatureBase64URL(signature)
 	if err != nil {
 		return [32]byte{}, err
@@ -305,13 +401,18 @@ func canonicalSignatureFingerprint(hostID, bundleSHA256 string, timestamp int64,
 		canonS.Sub(order, canonS)
 	}
 
+	writeLenPrefixed := func(h interface{ Write([]byte) (int, error) }, s string) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+
 	h := sha256.New()
-	h.Write([]byte(hostID))
-	h.Write([]byte{'|'})
-	h.Write([]byte(bundleSHA256))
-	h.Write([]byte{'|'})
-	h.Write([]byte(strconv.FormatInt(timestamp, 10)))
-	h.Write([]byte{'|'})
+	writeLenPrefixed(h, signerID)
+	writeLenPrefixed(h, domain)
+	writeLenPrefixed(h, payload)
+	writeLenPrefixed(h, strconv.FormatInt(timestamp, 10))
 	var buf [32]byte
 	h.Write(parsed.R.FillBytes(buf[:]))
 	h.Write(canonS.FillBytes(buf[:]))

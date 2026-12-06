@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/p2p-web/p2p-web/internal/auth"
 	"github.com/p2p-web/p2p-web/internal/bundle"
 	"github.com/p2p-web/p2p-web/internal/p2p"
 	"github.com/p2p-web/p2p-web/internal/protocol"
@@ -22,32 +23,44 @@ import (
 
 func main() {
 	var (
-		listenAddr   = flag.String("listen", ":8080", "HTTP/HTTPS listen address")
-		baseDomain   = flag.String("base-domain", "example.com", "base wildcard domain (without leading dot)")
-		roomsFile    = flag.String("rooms", "./rooms.json", "path to JSON file mapping room_id -> host_id")
-		cacheDir     = flag.String("cache-dir", "./data/bundles", "directory for SHA-256 static bundle cache")
-		cacheMaxMB   = flag.Int64("cache-max-mb", 2048, "max bundle cache disk usage in MiB before LRU GC (0 to disable)")
-		rateLimit    = flag.Float64("rate-limit", 20, "per-IP signaling/upload rate limit in requests/sec (<=0 to disable)")
-		rateBurst    = flag.Int("rate-burst", 60, "per-IP signaling/upload burst size")
+		listenAddr     = flag.String("listen", ":8080", "HTTP/HTTPS listen address")
+		baseDomain     = flag.String("base-domain", "example.com", "base wildcard domain (without leading dot)")
+		adminPubKey    = flag.String("admin-pubkey", "", "required admin P-256 public key (66-char compressed hex or PEM)")
+		cacheDir       = flag.String("cache-dir", "./data/bundles", "directory for bundle cache and dynamic room state")
+		cacheMaxMB     = flag.Int64("cache-max-mb", 2048, "max bundle cache disk usage in MiB before LRU GC (0 to disable)")
+		rateLimit      = flag.Float64("rate-limit", 20, "per-IP signaling/admin/upload rate limit in requests/sec (<=0 to disable)")
+		rateBurst      = flag.Int("rate-burst", 60, "per-IP signaling/admin/upload burst size")
 		trustProxy     = flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP headers from reverse proxy")
 		trustedProxies = flag.String("trusted-proxies", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", "comma-separated trusted reverse proxy IPs/CIDRs when -trust-proxy is enabled")
-		metricsToken   = flag.String("metrics-token", "", "optional Bearer token required for GET /_p2p/metrics")
-		stunList     = flag.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs")
-		tlsCert      = flag.String("tls-cert", "", "optional TLS certificate PEM path (wildcard cert)")
-		tlsKey       = flag.String("tls-key", "", "optional TLS private key PEM path")
+		stunList       = flag.String("stun", "stun:stun.l.google.com:19302", "comma-separated STUN server URLs")
+		tlsCert        = flag.String("tls-cert", "", "optional TLS certificate PEM path (wildcard cert)")
+		tlsKey         = flag.String("tls-key", "", "optional TLS private key PEM path")
 	)
 	flag.Parse()
 
-	logger := log.New(os.Stdout, "[server] ", log.LstdFlags)
+	logger := log.New(os.Stdout, "[bifrost_server] ", log.LstdFlags)
 
-	rooms, err := room.LoadManagerFromFile(*roomsFile)
+	_, adminPubHex, err := auth.ParsePublicKey(*adminPubKey)
 	if err != nil {
-		logger.Fatalf("failed to load rooms config %q: %v", *roomsFile, err)
+		logger.Fatalf("valid -admin-pubkey is required (66-char compressed P-256 hex or PEM): %v", err)
 	}
 
 	store, err := bundle.NewStore(*cacheDir)
 	if err != nil {
 		logger.Fatalf("failed to initialize bundle cache %q: %v", *cacheDir, err)
+	}
+
+	rooms, err := room.NewManager(nil)
+	if err != nil {
+		logger.Fatalf("failed to initialize room manager: %v", err)
+	}
+	rooms.SetBindingsFile(filepath.Join(*cacheDir, "rooms_bindings.json"))
+	loadedBindings, err := rooms.LoadBindings()
+	if err != nil {
+		logger.Fatalf("failed to load persisted room bindings: %v", err)
+	}
+	if loadedBindings > 0 {
+		logger.Printf("restored %d dynamic room binding(s) from cache state", loadedBindings)
 	}
 
 	rooms.SetStateFile(filepath.Join(*cacheDir, "static_rooms.json"))
@@ -92,12 +105,10 @@ func main() {
 			logger.Fatalf("invalid -trusted-proxies: %v", err)
 		}
 	}
-	if *metricsToken == "" {
-		logger.Printf("warning: -metrics-token not set; /_p2p/metrics is restricted to loopback addresses")
-	}
 
 	handler := server.New(server.Config{
 		BaseDomain:        *baseDomain,
+		AdminPubKey:       adminPubHex,
 		ICEServers:        iceServers,
 		SignalRatePerSec:  *rateLimit,
 		SignalBurst:       *rateBurst,
@@ -105,7 +116,6 @@ func main() {
 		TrustProxyHeaders: *trustProxy,
 		TrustedProxyCIDRs: parsedTrustedCIDRs,
 		CacheMaxBytes:     cacheMaxBytes,
-		MetricsToken:      *metricsToken,
 		Logger:            logger,
 	}, rooms, store)
 
@@ -131,7 +141,7 @@ func main() {
 		logger.Fatalf("both -tls-cert and -tls-key must be provided together")
 	}
 
-	logger.Printf("listening on %s (base-domain=%s, cache=%s)", *listenAddr, *baseDomain, *cacheDir)
+	logger.Printf("listening on %s (base-domain=%s, admin-pubkey=%s..., cache=%s)", *listenAddr, *baseDomain, adminPubHex[:12], *cacheDir)
 	if *tlsCert != "" && *tlsKey != "" {
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
 	} else {

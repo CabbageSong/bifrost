@@ -9,7 +9,7 @@
 * **核心交付**：
   * `internal/auth`：P-256 密钥对生成、PEM 持久化、压缩公钥编码（`host_id`）、带时间戳防重放的 ECDSA 签名与验签。
   * `internal/bundle`：前端目录确定性 Zip 打包、SHA-256 计算、解压防路径穿越（Zip Slip）与体积限制（防 Zip 炸弹）、基于 SHA-256 的内容寻址缓存（CAS）。
-  * `internal/room`：`room_id ↔ host_id` 静态配置加载、在线房间状态管理、一次性上传令牌管理。
+  * `internal/room`：`room_id ↔ host_id` 动态持久化绑定管理、在线房间状态管理、一次性上传令牌管理。
   * `internal/ws`：零外部依赖的 RFC 6455 WebSocket 服务端与客户端实现。
   * `internal/server`：子域名解析、原样静态文件托管、SPA 回退 `index.html`、Host 注册/上传接口、Client 信令透明转发。
   * `cmd/server` 与 `cmd/host`：可执行 CLI（支持 `host keygen`、`host run`、`server`）。
@@ -46,5 +46,5 @@
 
 * **核心交付**：
   * `examples/file-browser`：原生 HTML/JS 实现的“登录鉴权 + 目录浏览 + 缩略图预览 + 大文件流式下载”完整示例。
-  * Server 侧可选增强：基于 IP 的信令限流、缓存 LRU 垃圾回收、Prometheus 指标暴露。
+  * Server 侧可选增强：基于 IP 的信令限流、缓存 LRU 垃圾回收、管理员动态签名注册与鉴权查询。
   * 生产部署指引（通配符证书配置、反向代理透传 `Host` 头与 WebSocket Upgrade）。

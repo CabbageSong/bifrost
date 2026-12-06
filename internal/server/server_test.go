@@ -651,7 +651,7 @@ func TestReservedPathCanonicalizationAndRollbackETag(t *testing.T) {
 	}
 }
 
-func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
+func TestRateLimitAndCacheGC(t *testing.T) {
 	// 1. Test IPRateLimiter + proxy IP extraction anti-spoofing.
 	limiter := NewIPRateLimiter(1, 2)
 	now := time.Now()
@@ -699,7 +699,7 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		t.Fatalf("expected LRU bucket 2.2.2.2 evicted, got %+v", smallLimiter.buckets)
 	}
 
-	// 2. Test HTTP 429 rate limiting, Prometheus /_p2p/metrics auth, and automatic bundle LRU GC.
+	// 2. Test HTTP 429 rate limiting, automatic bundle LRU GC, and removal of /_p2p/metrics.
 	hostKey, _ := auth.GenerateKey()
 	hostID := auth.EncodeHostID(&hostKey.PublicKey)
 
@@ -722,7 +722,6 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		SignalRatePerSec: 10,
 		SignalBurst:      3,
 		CacheMaxBytes:    5000, // Only enough for 1 bundle (~4KB); uploading shaNew must GC shaOld.
-		MetricsToken:     "secret-metrics-tok",
 		Logger:           log.New(io.Discard, "", 0),
 	}, rooms, store)
 	ts := httptest.NewServer(srv)
@@ -777,7 +776,7 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		t.Fatalf("expected active bundle %s to be preserved by LRU GC", shaNew)
 	}
 
-	// Hit static route once to increment counter.
+	// Hit static route once.
 	sReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
 	sReq.Host = "demo.example.com"
 	sRes, _ := http.DefaultClient.Do(sReq)
@@ -799,70 +798,38 @@ func TestRateLimitPrometheusMetricsAndCacheGC(t *testing.T) {
 		t.Fatal("expected 429 Too Many Requests when exceeding signaling burst")
 	}
 
-	// Metrics endpoint must reject missing/wrong Bearer token.
-	unauthRes, _ := http.Get(ts.URL + PathMetrics)
-	_ = unauthRes.Body.Close()
-	if unauthRes.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without metrics token, got %d", unauthRes.StatusCode)
-	}
-
-	mReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathMetrics, nil)
-	mReq.Header.Set("Authorization", "Bearer secret-metrics-tok")
-	mRes, err := http.DefaultClient.Do(mReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	metricsBody, _ := io.ReadAll(mRes.Body)
-	_ = mRes.Body.Close()
-	if mRes.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 metrics with Bearer token, got %d", mRes.StatusCode)
-	}
-	bodyStr := string(metricsBody)
-	for _, expectedMetric := range []string{
-		"p2pweb_bound_rooms 1",
-		"p2pweb_online_rooms 1",
-		"p2pweb_http_static_requests_total 1",
-		"p2pweb_host_registrations_total 1",
-		"p2pweb_bundle_uploads_total 1",
-		"p2pweb_rate_limited_total",
-	} {
-		if !strings.Contains(bodyStr, expectedMetric) {
-			t.Fatalf("metrics output missing %q:\n%s", expectedMetric, bodyStr)
+	// Removed /_p2p/metrics must return 404 (both root and subdomain).
+	for _, hostHdr := range []string{"example.com", "demo.example.com"} {
+		mReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/_p2p/metrics", nil)
+		mReq.Host = hostHdr
+		mRes, err := http.DefaultClient.Do(mReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = mRes.Body.Close()
+		if mRes.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on removed /_p2p/metrics (Host=%s), got %d", hostHdr, mRes.StatusCode)
 		}
 	}
 
-	// 3. HEAD requests on /_p2p/health and /_p2p/metrics succeed with empty body,
-	// and metrics without -metrics-token rejects non-loopback clients (403) while allowing loopback.
-	noTokSrv := New(Config{
-		BaseDomain:       "example.com",
-		DisableRateLimit: true,
-		Logger:           log.New(io.Discard, "", 0),
-	}, rooms, store)
+	// HEAD and GET /_p2p/health must work with CORS headers.
 	recHead := httptest.NewRecorder()
-	reqHeadHealth, _ := http.NewRequest(http.MethodHead, "/_p2p/health", nil)
-	noTokSrv.ServeHTTP(recHead, reqHeadHealth)
+	reqHeadHealth, _ := http.NewRequest(http.MethodHead, PathHealth, nil)
+	srv.ServeHTTP(recHead, reqHeadHealth)
 	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
 		t.Fatalf("HEAD /_p2p/health got code=%d bodyLen=%d", recHead.Code, recHead.Body.Len())
 	}
-
-	recRemote := httptest.NewRecorder()
-	reqRemoteMetrics, _ := http.NewRequest(http.MethodGet, "/_p2p/metrics", nil)
-	reqRemoteMetrics.RemoteAddr = "203.0.113.50:5555"
-	noTokSrv.ServeHTTP(recRemote, reqRemoteMetrics)
-	if recRemote.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-loopback metrics without token, got %d", recRemote.Code)
-	}
-
-	recLoopbackHead := httptest.NewRecorder()
-	reqLoopHead, _ := http.NewRequest(http.MethodHead, "/_p2p/metrics", nil)
-	reqLoopHead.RemoteAddr = "127.0.0.1:5555"
-	noTokSrv.ServeHTTP(recLoopbackHead, reqLoopHead)
-	if recLoopbackHead.Code != http.StatusOK || recLoopbackHead.Body.Len() != 0 {
-		t.Fatalf("HEAD loopback /_p2p/metrics got code=%d bodyLen=%d", recLoopbackHead.Code, recLoopbackHead.Body.Len())
+	if recHead.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS header on /_p2p/health, got %q", recHead.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
 
-func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
+func TestDynamicAdminBindUnbindStaticPersistenceAndSecurity(t *testing.T) {
+	adminKey, _ := auth.GenerateKey()
+	adminPubHex := auth.EncodeHostID(&adminKey.PublicKey)
+
+	nonAdminKey, _ := auth.GenerateKey()
+
 	localKey, _ := auth.GenerateKey()
 	localHostID := auth.EncodeHostID(&localKey.PublicKey)
 
@@ -878,27 +845,15 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Prepare server-local directory for "docs" with a symlink escape trap.
-	docsDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(docsDir, "index.html"), []byte("<!doctype html><h1>Docs Home</h1>"), 0o644)
-	_ = os.WriteFile(filepath.Join(docsDir, "app.js"), []byte("console.log('docs');"), 0o644)
-	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
-	_ = os.WriteFile(outsideSecret, []byte("TOP-SECRET"), 0o644)
-	_ = os.Symlink(outsideSecret, filepath.Join(docsDir, "escape.txt"))
-	_ = os.Symlink(outsideSecret, filepath.Join(docsDir, "escape-noext"))
-
 	cacheDir := t.TempDir()
+	bindingsFile := filepath.Join(cacheDir, "rooms_bindings.json")
 	stateFile := filepath.Join(cacheDir, "static_rooms.json")
-	bindings := map[string]room.Binding{
-		"local":    {HostID: localHostID, Mode: protocol.RoomModeStatic},
-		"p2p-only": {HostID: p2pHostID, Mode: protocol.RoomModeP2P},
-		"docs":     {StaticDir: docsDir},
-	}
 
-	rooms, err := room.NewManagerWithBindings(bindings)
+	rooms, err := room.NewManager(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rooms.SetBindingsFile(bindingsFile)
 	rooms.SetStateFile(stateFile)
 	store, err := bundle.NewStore(cacheDir)
 	if err != nil {
@@ -907,6 +862,7 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 
 	srv := New(Config{
 		BaseDomain:       "example.com",
+		AdminPubKey:      adminPubHex,
 		CacheMaxBytes:    6000, // tighter than 2x4000B so LRU GC preserves pinned static bundle
 		DisableRateLimit: true,
 		Logger:           log.New(io.Discard, "", 0),
@@ -915,7 +871,188 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 	defer ts.Close()
 	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
 
-	// 1. Register & upload static room via /_p2p/host/register (Mode: "static").
+	postJSON := func(path string, body any) *http.Response {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Before admin binds, host registration is rejected with HOST_NOT_BOUND and HTTP returns 404.
+	preHostConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	preSig, _ := auth.SignRegistration(localKey, localSHA, now)
+	_ = preHostConn.WriteJSON(protocol.Message{
+		Type:         protocol.TypeRegister,
+		HostID:       localHostID,
+		BundleSHA256: localSHA,
+		Mode:         protocol.RoomModeStatic,
+		Timestamp:    now,
+		Signature:    preSig,
+	})
+	var preErr protocol.Message
+	if err := preHostConn.ReadJSON(&preErr); err != nil {
+		t.Fatal(err)
+	}
+	_ = preHostConn.Close()
+	if preErr.Type != protocol.TypeError || preErr.Code != protocol.ErrCodeHostNotBound {
+		t.Fatalf("expected HOST_NOT_BOUND before admin bind, got %+v", preErr)
+	}
+
+	// 2. Non-admin signature, expired signature, and GET listing attempts are rejected.
+	getRoomsReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathAdminRooms, nil)
+	getRoomsResp, err := ts.Client().Do(getRoomsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getRoomsResp.Body.Close()
+	if getRoomsResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s expected 405 (no room enumeration), got %d", PathAdminRooms, getRoomsResp.StatusCode)
+	}
+
+	optReq, _ := http.NewRequest(http.MethodOptions, ts.URL+PathAdminRooms, nil)
+	optResp, err := ts.Client().Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent || optResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("OPTIONS %s got status=%d cors=%q", PathAdminRooms, optResp.StatusCode, optResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	badSig, _ := auth.SignAdminBind(nonAdminKey, "local", localHostID, protocol.RoomModeStatic, now)
+	badResp := postJSON(PathAdminRooms, protocol.AdminBindRequest{
+		RoomID:    "local",
+		HostID:    localHostID,
+		Mode:      protocol.RoomModeStatic,
+		Timestamp: now,
+		Signature: badSig,
+	})
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized || badResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("non-admin signature expected 401 with CORS, got %d", badResp.StatusCode)
+	}
+
+	expiredTS := now - 300
+	expiredSig, _ := auth.SignAdminBind(adminKey, "local", localHostID, protocol.RoomModeStatic, expiredTS)
+	expResp := postJSON(PathAdminRooms, protocol.AdminBindRequest{
+		RoomID:    "local",
+		HostID:    localHostID,
+		Mode:      protocol.RoomModeStatic,
+		Timestamp: expiredTS,
+		Signature: expiredSig,
+	})
+	_ = expResp.Body.Close()
+	if expResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired admin signature expected 401, got %d", expResp.StatusCode)
+	}
+
+	// 3. Valid admin bind for "local" (static) and "p2p-only" (p2p), plus replay & conflict protection.
+	bindLocalSig, _ := auth.SignAdminBind(adminKey, "local", localHostID, protocol.RoomModeStatic, now)
+	bindLocalReq := protocol.AdminBindRequest{
+		RoomID:    "local",
+		HostID:    localHostID,
+		Mode:      protocol.RoomModeStatic,
+		Timestamp: now,
+		Signature: bindLocalSig,
+	}
+	bindResp := postJSON(PathAdminRooms, bindLocalReq)
+	_ = bindResp.Body.Close()
+	if bindResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin bind local expected 200, got %d", bindResp.StatusCode)
+	}
+
+	// Replaying the exact same signed bind request must fail with 401 REPLAY_DETECTED.
+	replayResp := postJSON(PathAdminRooms, bindLocalReq)
+	replayBody, _ := io.ReadAll(replayResp.Body)
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(replayBody), protocol.ErrCodeReplayDetected) {
+		t.Fatalf("expected 401 REPLAY_DETECTED, got %d %s", replayResp.StatusCode, string(replayBody))
+	}
+
+	// Binding another room to localHostID must return 409 Conflict without leaking "local".
+	conflictSig, _ := auth.SignAdminBind(adminKey, "other-room", localHostID, protocol.RoomModeStatic, now)
+	conflictResp := postJSON(PathAdminRooms, protocol.AdminBindRequest{
+		RoomID:    "other-room",
+		HostID:    localHostID,
+		Mode:      protocol.RoomModeStatic,
+		Timestamp: now,
+		Signature: conflictSig,
+	})
+	conflictBody, _ := io.ReadAll(conflictResp.Body)
+	_ = conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict || strings.Contains(string(conflictBody), "local") {
+		t.Fatalf("expected 409 conflict without leaking existing room name, got %d %s", conflictResp.StatusCode, string(conflictBody))
+	}
+
+	bindP2PSig, _ := auth.SignAdminBind(adminKey, "p2p-only", p2pHostID, protocol.RoomModeP2P, now)
+	bindP2PResp := postJSON(PathAdminRooms, protocol.AdminBindRequest{
+		RoomID:    "p2p-only",
+		HostID:    p2pHostID,
+		Mode:      protocol.RoomModeP2P,
+		Timestamp: now,
+		Signature: bindP2PSig,
+	})
+	_ = bindP2PResp.Body.Close()
+	if bindP2PResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin bind p2p-only expected 200, got %d", bindP2PResp.StatusCode)
+	}
+
+	// 3b. Admin room listing rejects GET, non-admin sigs, and replays, and returns bound rooms for valid admin sig.
+	getListReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathAdminRoomsList, nil)
+	getListResp, err := ts.Client().Do(getListReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getListResp.Body.Close()
+	if getListResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s expected 405, got %d", PathAdminRoomsList, getListResp.StatusCode)
+	}
+
+	badListSig, _ := auth.SignAdminList(nonAdminKey, now)
+	badListResp := postJSON(PathAdminRoomsList, protocol.AdminListRequest{
+		Timestamp: now,
+		Signature: badListSig,
+	})
+	_ = badListResp.Body.Close()
+	if badListResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("non-admin list signature expected 401, got %d", badListResp.StatusCode)
+	}
+
+	listSig, _ := auth.SignAdminList(adminKey, now)
+	listReqBody := protocol.AdminListRequest{
+		Timestamp: now,
+		Signature: listSig,
+	}
+	listResp := postJSON(PathAdminRoomsList, listReqBody)
+	listRaw, _ := io.ReadAll(listResp.Body)
+	_ = listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin list expected 200, got %d (%s)", listResp.StatusCode, string(listRaw))
+	}
+	var listDecoded protocol.AdminListResponse
+	if err := json.Unmarshal(listRaw, &listDecoded); err != nil {
+		t.Fatalf("decode admin list failed: %v", err)
+	}
+	if len(listDecoded.Rooms) != 2 || listDecoded.Rooms[0].RoomID != "local" || listDecoded.Rooms[1].RoomID != "p2p-only" {
+		t.Fatalf("unexpected admin list rooms: %+v", listDecoded.Rooms)
+	}
+
+	replayListResp := postJSON(PathAdminRoomsList, listReqBody)
+	_ = replayListResp.Body.Close()
+	if replayListResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed admin list expected 401, got %d", replayListResp.StatusCode)
+	}
+
+	// 4. Register & upload static room via /_p2p/host/register (Mode: "static").
 	hConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -950,8 +1087,8 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = upResp.Body.Close()
-	if upResp.StatusCode != http.StatusOK {
-		t.Fatalf("upload status=%d, want 200", upResp.StatusCode)
+	if upResp.StatusCode != http.StatusOK || upResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("upload status=%d cors=%q", upResp.StatusCode, upResp.Header.Get("Access-Control-Allow-Origin"))
 	}
 
 	var regAck protocol.Message
@@ -961,12 +1098,11 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 	if regAck.Type != protocol.TypeRegistered || regAck.Mode != protocol.RoomModeStatic {
 		t.Fatalf("expected static TypeRegistered, got %+v", regAck)
 	}
-	// Host immediately disconnects; room must stay reachable.
 	_ = hConn.Close()
 
-	// 2. HTTP GET & SPA fallback succeed without any live Host connection.
-	for _, path := range []string{"/", "/tools/hash"} {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	// 5. HTTP GET & SPA fallback succeed without any live Host connection.
+	for _, p := range []string{"/", "/tools/hash"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+p, nil)
 		req.Host = "local.example.com"
 		resp, err := ts.Client().Do(req)
 		if err != nil {
@@ -975,7 +1111,7 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "Local Static") {
-			t.Fatalf("GET local.example.com%s -> %d %q", path, resp.StatusCode, string(b))
+			t.Fatalf("GET local.example.com%s -> %d %q", p, resp.StatusCode, string(b))
 		}
 	}
 	missingAsset, _ := http.NewRequest(http.MethodGet, ts.URL+"/missing.css", nil)
@@ -986,7 +1122,7 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		t.Fatalf("expected 404 for missing static asset, got %d", missingResp.StatusCode)
 	}
 
-	// 3. p2p-only room rejects static mode registration.
+	// 6. p2p-only room rejects static mode registration.
 	p2pConn, err := ws.Dial(context.Background(), wsBase+PathHostRegister, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1009,63 +1145,24 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		t.Fatalf("expected MODE_NOT_ALLOWED, got %+v", modeErr)
 	}
 
-	// 4. static_dir room serves files + SPA fallback and blocks symlink escape.
-	for _, tc := range []struct {
-		path string
-		want int
-		body string
-	}{
-		{"/", http.StatusOK, "Docs Home"},
-		{"/app.js", http.StatusOK, "console.log('docs')"},
-		{"/spa/subroute", http.StatusOK, "Docs Home"},
-		{"/escape.txt", http.StatusNotFound, ""},
-		{"/escape-noext", http.StatusNotFound, ""},
-	} {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
-		req.Host = "docs.example.com"
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != tc.want {
-			t.Fatalf("docs.example.com%s status=%d, want %d", tc.path, resp.StatusCode, tc.want)
-		}
-		if tc.body != "" && !strings.Contains(string(b), tc.body) {
-			t.Fatalf("docs.example.com%s body=%q missing %q", tc.path, string(b), tc.body)
-		}
+	// 7. Client WebSocket signaling on static room returns P2P_DISABLED.
+	cConn, err := ws.Dial(context.Background(), wsBase+PathClientSignal, http.Header{
+		"Host":   []string{"local.example.com"},
+		"Origin": []string{"http://local.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errMsg protocol.Message
+	if err := cConn.ReadJSON(&errMsg); err != nil {
+		t.Fatal(err)
+	}
+	_ = cConn.Close()
+	if errMsg.Type != protocol.TypeError || errMsg.Code != protocol.ErrCodeP2PDisabled {
+		t.Fatalf("local.example.com signal got %+v, want P2P_DISABLED", errMsg)
 	}
 
-	// 5. Client WebSocket signaling on both static and static_dir returns P2P_DISABLED.
-	for _, hostHdr := range []string{"local.example.com", "docs.example.com"} {
-		cConn, err := ws.Dial(context.Background(), wsBase+PathClientSignal, http.Header{
-			"Host":   []string{hostHdr},
-			"Origin": []string{"http://" + hostHdr},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var errMsg protocol.Message
-		if err := cConn.ReadJSON(&errMsg); err != nil {
-			t.Fatal(err)
-		}
-		_ = cConn.Close()
-		if errMsg.Type != protocol.TypeError || errMsg.Code != protocol.ErrCodeP2PDisabled {
-			t.Fatalf("%s signal got %+v, want P2P_DISABLED", hostHdr, errMsg)
-		}
-	}
-
-	// 6. Metrics report p2pweb_static_rooms 2.
-	mReq, _ := http.NewRequest(http.MethodGet, ts.URL+PathMetrics, nil)
-	mReq.RemoteAddr = "127.0.0.1:1234"
-	mRec := httptest.NewRecorder()
-	srv.ServeHTTP(mRec, mReq)
-	if !strings.Contains(mRec.Body.String(), "p2pweb_static_rooms 2") {
-		t.Fatalf("expected p2pweb_static_rooms 2 in metrics:\n%s", mRec.Body.String())
-	}
-
-	// 7. Adding an unrelated unpinned bundle triggers LRU GC, yet pinned static room bundle stays intact.
+	// 8. Adding an unrelated unpinned bundle triggers LRU GC, yet pinned static room bundle stays intact.
 	extraDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(extraDir, "index.html"), []byte("temp"), 0o644)
 	_ = os.WriteFile(filepath.Join(extraDir, "pad.bin"), bytes.Repeat([]byte("X"), 4000), 0o644)
@@ -1078,10 +1175,15 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 		t.Fatal("expected static room bundle to remain protected by IsBundleActive")
 	}
 
-	// 8. Simulate server restart restoring state from static_rooms.json.
-	roomsRestarted, err := room.NewManagerWithBindings(bindings)
+	// 9. Simulate server restart restoring dynamic bindings + static_rooms.json.
+	roomsRestarted, err := room.NewManager(nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	roomsRestarted.SetBindingsFile(bindingsFile)
+	loadedBindings, err := roomsRestarted.LoadBindings()
+	if err != nil || loadedBindings != 2 {
+		t.Fatalf("LoadBindings after restart = (%d, %v), want (2, nil)", loadedBindings, err)
 	}
 	roomsRestarted.SetStateFile(stateFile)
 	restored, err := roomsRestarted.LoadStaticState(store.Has)
@@ -1090,6 +1192,7 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 	}
 	srvRestarted := New(Config{
 		BaseDomain:       "example.com",
+		AdminPubKey:      adminPubHex,
 		DisableRateLimit: true,
 		Logger:           log.New(io.Discard, "", 0),
 	}, roomsRestarted, store)
@@ -1099,5 +1202,27 @@ func TestStaticNoP2PRoomPublishPersistenceAndStaticDir(t *testing.T) {
 	srvRestarted.ServeHTTP(recAfter, reqAfter)
 	if recAfter.Code != http.StatusOK || !strings.Contains(recAfter.Body.String(), "Local Static") {
 		t.Fatalf("static room unavailable after server restart: code=%d", recAfter.Code)
+	}
+
+	// 10. Admin unbind removes "local" from running server and persistence.
+	unbindSig, _ := auth.SignAdminUnbind(adminKey, "local", time.Now().Unix())
+	unbindResp := postJSON(PathAdminRoomsUnbind, protocol.AdminUnbindRequest{
+		RoomID:    "local",
+		Timestamp: time.Now().Unix(),
+		Signature: unbindSig,
+	})
+	_ = unbindResp.Body.Close()
+	if unbindResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin unbind expected 200, got %d", unbindResp.StatusCode)
+	}
+	reqUnbound, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	reqUnbound.Host = "local.example.com"
+	unboundGetResp, err := ts.Client().Do(reqUnbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unboundGetResp.Body.Close()
+	if unboundGetResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after unbind, got %d", unboundGetResp.StatusCode)
 	}
 }

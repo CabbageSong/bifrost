@@ -32,4 +32,23 @@ func TestMessageJSONRoundTrip(t *testing.T) {
 	if string(decoded.Candidate) != string(orig.Candidate) {
 		t.Fatalf("candidate raw json mismatch: %s", string(decoded.Candidate))
 	}
+
+	bindReq := AdminBindRequest{
+		RoomID:    "demo",
+		HostID:    "02" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Mode:      RoomModeStatic,
+		Timestamp: 1733200000,
+		Signature: "sig123",
+	}
+	bindRaw, err := json.Marshal(bindReq)
+	if err != nil {
+		t.Fatalf("Marshal AdminBindRequest failed: %v", err)
+	}
+	var bindDecoded AdminBindRequest
+	if err := json.Unmarshal(bindRaw, &bindDecoded); err != nil {
+		t.Fatalf("Unmarshal AdminBindRequest failed: %v", err)
+	}
+	if bindDecoded != bindReq {
+		t.Fatalf("AdminBindRequest round-trip mismatch: %+v vs %+v", bindDecoded, bindReq)
+	}
 }
