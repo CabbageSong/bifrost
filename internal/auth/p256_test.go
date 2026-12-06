@@ -1,9 +1,13 @@
 package auth
 
 import (
+	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"math"
 	"math/big"
@@ -105,6 +109,32 @@ func TestSaveAndLoadPrivateKeyPEM(t *testing.T) {
 	}
 	if EncodeHostID(&orig.PublicKey) != EncodeHostID(&loaded.PublicKey) {
 		t.Fatalf("loaded key does not match original key")
+	}
+
+	// PKCS#8 PEM (as exported by WebCrypto / OpenSSL) must also load cleanly.
+	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8Path := filepath.Join(dir, "host-pkcs8.key")
+	if err := os.WriteFile(pkcs8Path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedPKCS8, err := LoadPrivateKeyPEM(pkcs8Path)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyPEM PKCS#8 failed: %v", err)
+	}
+	if EncodeHostID(&orig.PublicKey) != EncodeHostID(&loadedPKCS8.PublicKey) {
+		t.Fatalf("PKCS#8 loaded key mismatch")
+	}
+
+	// Non-P-256 EC key (e.g. P-384) must be rejected.
+	p384Key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p384DER, _ := x509.MarshalPKCS8PrivateKey(p384Key)
+	p384Path := filepath.Join(dir, "p384.key")
+	_ = os.WriteFile(p384Path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p384DER}), 0o600)
+	if _, err := LoadPrivateKeyPEM(p384Path); err == nil {
+		t.Fatal("expected error loading P-384 key")
 	}
 }
 

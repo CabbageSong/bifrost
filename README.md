@@ -33,6 +33,7 @@ p2p-web/
 │   └── ws/              # 零外部依赖的 RFC 6455 WebSocket 实现（服务端 & 客户端）
 ├── sdk/                 # 浏览器端零依赖 ES Module 基础库 (p2p-sdk.js) 与自动化测试
 ├── examples/
+│   ├── admin-portal/    # 纯静态项目管理控制台（指标监控、Room 启动台、密钥生成、浏览器直传发布）
 │   ├── hello-web/       # 基础 P2P Ping 演示页
 │   ├── static-local/    # 纯本地静态 Room 示例（无 P2P，host publish 一次发布即离线）
 │   └── file-browser/    # 完整示例：鉴权登录、目录浏览、缩略图预览与防 OOM 大文件流式下载
@@ -47,7 +48,7 @@ p2p-web/
 
 ```bash
 go test -race ./...
-node --test sdk/p2p-sdk.test.mjs
+node --test sdk/p2p-sdk.test.mjs examples/admin-portal/portal.test.mjs
 ```
 
 ### 2. 生成 Host P-256 密钥并获取 `host_id`
@@ -95,13 +96,13 @@ Host 会自动将 `./examples/file-browser` 打包为 zip 并计算 SHA-256，�
 
 ### 5. 一次性发布纯本地静态 Room（无需后台保活）
 
-若某个 Room 只需要纯静态前端（无需 P2P DataChannel），使用 `publish` 子命令一次性上传发布即可退出：
+若某个 Room 只需要纯静态前端（无需 P2P DataChannel），使用 `publish` 子命令一次性上传发布即可退出（也可直接发布 `./examples/admin-portal` 作为纯静态项目管理控制台入口）：
 
 ```bash
 go run ./cmd/host publish \
   -key ./local.key \
   -server http://127.0.0.1:8080 \
-  -web-dir ./examples/static-local
+  -web-dir ./examples/admin-portal
 ```
 
 ### 6. 访问静态页面

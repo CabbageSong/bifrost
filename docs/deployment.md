@@ -158,7 +158,9 @@ Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须*
   }
   ```
 
-> **提示**：Server 对两种纯静态房间均会自动拒绝 `WSS /_p2p/signal` 握手（返回错误码 `P2P_DISABLED`），并保持正常的 SPA 路由回退与 Origin 隔离。
+> **提示**：
+> - Server 对两种纯静态房间均会自动拒绝 `WSS /_p2p/signal` 握手（返回错误码 `P2P_DISABLED`），并保持正常的 SPA 路由回退与 Origin 隔离。
+> - 可直接发布 `./examples/admin-portal` 作为纯静态项目管理入口（支持同域 `/_p2p/health` 与 `/_p2p/metrics` 监控、`rooms.json` 校验生成、P-256 密钥生成及浏览器端签名直传发布）。
 
 ---
 

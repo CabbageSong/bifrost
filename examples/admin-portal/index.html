@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>p2p-web 管理入口（纯静态 Room）</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-title">p2p-web 管理控制台</span>
+        <span class="pill accent">Static Mode · 零后台保活</span>
+        <span class="pill" id="healthBadge">检测 Server...</span>
+      </div>
+      <nav class="tabs" aria-label="主导航">
+        <button class="tab-btn active" data-tab="overview">概览与监控</button>
+        <button class="tab-btn" data-tab="rooms">Room 入口 &amp; 配置</button>
+        <button class="tab-btn" data-tab="publish">浏览器静态发布</button>
+        <button class="tab-btn" data-tab="keys">P-256 密钥工坊</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. 概览与监控 -->
+    <section id="panel-overview" class="panel active">
+      <div class="card">
+        <h2>集群与同域 Server 状态</h2>
+        <p class="muted">
+          本控制台作为纯静态 Room 原样托管于当前 Server（不保存任何私钥至服务端，不引入 TURN）。
+          各子域名 Room 拥有独立浏览器 Origin 隔离；若配置了 <code>-metrics-token</code>，可在此输入 Bearer Token 直接读取 Prometheus 运维指标。
+        </p>
+
+        <div class="form-grid">
+          <label>
+            基础域名（Base Domain）
+            <input type="text" id="baseDomainInput" placeholder="phenix.my" />
+          </label>
+          <label>
+            Prometheus Metrics Bearer Token（可选）
+            <input type="password" id="metricsTokenInput" placeholder="留空则按 loopback 策略尝试请求" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="row">
+          <button class="btn" id="refreshMetricsBtn">刷新健康状态与指标</button>
+          <label class="inline">
+            <input type="checkbox" id="autoRefreshChk" />
+            每 5 秒自动刷新
+          </label>
+          <label class="inline">
+            <input type="checkbox" id="rememberTokenChk" />
+            在当前浏览器 localStorage 记住 Token
+          </label>
+          <span class="muted" id="healthDetailText"></span>
+        </div>
+
+        <div class="grid-metrics" id="metricsGrid">
+          <div class="metric-box"><div class="metric-label">已绑定 Room</div><div class="metric-value" id="mBoundRooms">-</div></div>
+          <div class="metric-box"><div class="metric-label">在线 P2P Room</div><div class="metric-value" id="mOnlineRooms">-</div></div>
+          <div class="metric-box"><div class="metric-label">持久化/目录静态 Room</div><div class="metric-value" id="mStaticRooms">-</div></div>
+          <div class="metric-box"><div class="metric-label">信令连接客户端</div><div class="metric-value" id="mSigClients">-</div></div>
+          <div class="metric-box"><div class="metric-label">静态/SPA 请求累计</div><div class="metric-value" id="mStaticReqs">-</div></div>
+          <div class="metric-box"><div class="metric-label">Host 鉴权注册累计</div><div class="metric-value" id="mHostRegs">-</div></div>
+          <div class="metric-box"><div class="metric-label">前端包上传累计</div><div class="metric-value" id="mUploads">-</div></div>
+          <div class="metric-box"><div class="metric-label">限流拦截次数</div><div class="metric-value" id="mRateLimited">-</div></div>
+        </div>
+
+        <div class="notice" id="metricsStatusBox" hidden></div>
+
+        <details style="margin-top: 14px;">
+          <summary class="muted" style="cursor: pointer;">查看原始 Prometheus /_p2p/metrics 输出</summary>
+          <pre class="logbox" id="rawMetricsPre">尚未拉取指标。</pre>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>快捷入口与常用端点</h3>
+        <div class="grid-rooms" id="overviewRoomsPreview"></div>
+      </div>
+    </section>
+
+    <!-- 2. Room 入口 & rooms.json 配置 -->
+    <section id="panel-rooms" class="panel">
+      <div class="card">
+        <div class="row" style="margin-top: 0; justify-content: space-between;">
+          <div>
+            <h2>Room 启动台（本地工作台配置）</h2>
+            <p class="muted">出于房间隔离安全边界，Server 不向未鉴权公网暴露 <code>rooms.json</code> 列表。您可以在此维护本地书签或直接导入 Server 的 <code>rooms.json</code>。</p>
+          </div>
+          <div class="row" style="margin-top: 0;">
+            <button class="btn secondary" id="loadDefaultsBtn">恢复默认示例列表</button>
+          </div>
+        </div>
+
+        <div class="grid-rooms" id="roomsList"></div>
+      </div>
+
+      <div class="split">
+        <div class="card">
+          <h3>添加或更新 Room 条目</h3>
+          <div class="form-grid">
+            <label>
+              Room ID（子域名）
+              <input type="text" id="newRoomId" placeholder="例如 docs / portal / nas" />
+            </label>
+            <label>
+              运行模式
+              <select id="newRoomMode">
+                <option value="static">static（纯静态发布，无需后台保活）</option>
+                <option value="p2p">p2p（常驻 Host WebRTC P2P）</option>
+                <option value="flexible">flexible（字符串简写，兼容 p2p/static）</option>
+                <option value="static_dir">static_dir（Server 本机静态目录）</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label id="newRoomHostWrap">
+              Host ID（66 位压缩 P-256 公钥 Hex）
+              <input type="text" id="newRoomHostId" placeholder="02/03 开头共 66 位 hex（可由密钥工坊生成）" />
+            </label>
+            <label id="newRoomDirWrap" hidden>
+              Server 本机静态目录路径（static_dir）
+              <input type="text" id="newRoomStaticDir" placeholder="/var/www/docs" />
+            </label>
+            <label>
+              备注名称（仅本地显示）
+              <input type="text" id="newRoomNote" placeholder="例如：团队文档站" />
+            </label>
+          </div>
+          <div class="row">
+            <button class="btn" id="saveRoomBtn">保存 Room 到列表</button>
+          </div>
+          <div class="notice" id="roomFormNotice" hidden></div>
+        </div>
+
+        <div class="card">
+          <h3>导入 / 导出 <code>rooms.json</code> &amp; 部署命令</h3>
+          <p class="muted">粘贴或导入 Server 的 <code>rooms.json</code> 即可校验语法与公钥格式并同步启动台。</p>
+          <div class="row">
+            <input type="file" id="importRoomsFile" accept=".json,application/json" style="max-width: 240px;" />
+            <button class="btn secondary" id="parseRoomsBtn">解析并导入列表</button>
+            <button class="btn secondary" id="copyRoomsBtn">复制 JSON</button>
+            <button class="btn" id="downloadRoomsBtn">下载 rooms.json</button>
+          </div>
+          <textarea class="code" id="roomsJsonEditor" style="margin-top: 10px;"></textarea>
+          <div class="notice" id="roomsJsonNotice" hidden></div>
+          <h3 style="margin-top: 14px;">自动生成的 CLI 部署命令</h3>
+          <pre class="logbox" id="cliGuidePre"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 浏览器纯静态发布器 -->
+    <section id="panel-publish" class="panel">
+      <div class="card">
+        <h2>浏览器直连静态发布（替代 <code>host publish</code>）</h2>
+        <p class="muted">
+          私钥仅在当前浏览器标签页内存中参与 WebCrypto P-256 签名，<strong>绝不会上传或保存至 Server</strong>。
+          打包并发布完成后 Server 将持久化静态 bundle，页面即可立即通过子域名访问，无需后台常驻 Host 进程。
+        </p>
+
+        <div class="split" style="margin-top: 14px;">
+          <div>
+            <label>
+              1. 加载房间私钥 PEM（支持 <code>host keygen</code> 导出的 EC PRIVATE KEY 或 PKCS#8）
+              <input type="file" id="publishKeyFile" accept=".key,.pem,text/plain" style="margin-top: 6px;" />
+            </label>
+            <textarea class="code" id="publishKeyPem" placeholder="粘贴 -----BEGIN EC PRIVATE KEY----- 或 -----BEGIN PRIVATE KEY----- ..." style="margin-top: 8px; min-height: 115px;"></textarea>
+            <div class="row">
+              <button class="btn secondary" id="parsePublishKeyBtn">解析私钥</button>
+              <button class="btn secondary" id="clearPublishKeyBtn">清空内存私钥</button>
+            </div>
+            <div class="notice" id="publishKeyNotice" hidden></div>
+          </div>
+
+          <div>
+            <label>
+              2. 选择要发布的静态前端来源
+              <select id="publishSourceSelect" style="margin-top: 6px;">
+                <option value="dir">上传本地构建目录（必须含 index.html）</option>
+                <option value="inline">在线编写单页 index.html 立即发布</option>
+              </select>
+            </label>
+
+            <div id="publishDirBox" style="margin-top: 10px;">
+              <input type="file" id="publishDirInput" webkitdirectory multiple />
+              <p class="muted" id="publishDirSummary" style="margin-top: 8px;">请选择本地前端构建目录（自动排除保留路径检查并按确定性格式打包 Zip）。</p>
+            </div>
+
+            <div id="publishInlineBox" style="margin-top: 10px;" hidden>
+              <textarea class="code" id="publishInlineHtml" style="min-height: 165px;"></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="row" style="margin-top: 16px;">
+          <button class="btn" id="packAndPublishBtn">打包、签名并发布到 Server（Static Mode）</button>
+          <span class="muted" id="publishBundleInfo"></span>
+        </div>
+
+        <div class="notice" id="publishResultNotice" hidden></div>
+        <pre class="logbox" id="publishLogPre">等待操作...</pre>
+      </div>
+    </section>
+
+    <!-- 4. P-256 密钥工坊 -->
+    <section id="panel-keys" class="panel">
+      <div class="card">
+        <h2>P-256 密钥生成与转换（等同 <code>host keygen</code>）</h2>
+        <p class="muted">
+          使用浏览器原生 WebCrypto ECDSA P-256 在本地生成密钥对，推导 33 字节压缩公钥编码 <code>host_id</code>，并可直接导出 Go CLI 兼容的 <code>EC PRIVATE KEY</code> PEM 文件。
+        </p>
+
+        <div class="row">
+          <button class="btn" id="genKeyBtn">生成新 P-256 密钥对</button>
+          <button class="btn secondary" id="copyHostIdBtn" disabled>复制 host_id</button>
+          <button class="btn secondary" id="downloadSec1Btn" disabled>下载 host.key (EC PRIVATE KEY)</button>
+          <button class="btn secondary" id="downloadPkcs8Btn" disabled>下载 PKCS#8 PEM</button>
+          <button class="btn secondary" id="useForPublishBtn" disabled>带此私钥前往静态发布 →</button>
+        </div>
+
+        <div class="form-grid" style="margin-top: 14px;">
+          <label>
+            推导的 Host ID（绑定至 rooms.json）
+            <input type="text" id="genHostIdOut" readonly placeholder="点击上方按钮生成..." />
+          </label>
+          <label>
+            示例 Room 名称（用于生成绑定片段）
+            <input type="text" id="genSampleRoomName" value="my-static-app" />
+          </label>
+        </div>
+
+        <div class="split" style="margin-top: 12px;">
+          <div>
+            <h3 style="font-size: 14px;"><code>EC PRIVATE KEY</code> PEM（标准 .key 格式）</h3>
+            <textarea class="code" id="genSec1Out" readonly></textarea>
+          </div>
+          <div>
+            <h3 style="font-size: 14px;">对应 <code>rooms.json</code> 配置片段</h3>
+            <pre class="logbox" id="genRoomsSnippet" style="margin-top: 0;">尚未生成密钥。</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

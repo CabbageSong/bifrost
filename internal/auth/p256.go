@@ -87,7 +87,7 @@ func SavePrivateKeyPEM(path string, key *ecdsa.PrivateKey) error {
 	return nil
 }
 
-// LoadPrivateKeyPEM reads a P-256 private key from a PEM file.
+// LoadPrivateKeyPEM reads a P-256 private key from a SEC1 or PKCS#8 PEM file.
 func LoadPrivateKeyPEM(path string) (*ecdsa.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -97,9 +97,19 @@ func LoadPrivateKeyPEM(path string) (*ecdsa.PrivateKey, error) {
 	if block == nil {
 		return nil, errors.New("failed to decode PEM block")
 	}
-	key, err := x509.ParseECPrivateKey(block.Bytes)
+	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		if key.Curve != elliptic.P256() {
+			return nil, errors.New("private key is not P-256")
+		}
+		return key, nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("parse ec private key: %w", err)
+		return nil, fmt.Errorf("parse private key PEM (SEC1/PKCS8): %w", err)
+	}
+	key, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("pkcs8 private key is not ECDSA")
 	}
 	if key.Curve != elliptic.P256() {
 		return nil, errors.New("private key is not P-256")

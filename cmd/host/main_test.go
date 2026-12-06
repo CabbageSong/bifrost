@@ -255,12 +255,11 @@ func TestBuildHostRPCRouterWithFileServiceAndAuth(t *testing.T) {
 		t.Fatalf("expected unauthenticated fs.list to succeed when password is empty: %v", err)
 	}
 
-	// 6. Verify examples/file-browser and examples/static-local pack cleanly.
-	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "file-browser")); err != nil {
-		t.Fatalf("PackDir examples/file-browser failed: %v", err)
-	}
-	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "static-local")); err != nil {
-		t.Fatalf("PackDir examples/static-local failed: %v", err)
+	// 6. Verify examples pack cleanly.
+	for _, exampleDir := range []string{"file-browser", "static-local", "admin-portal"} {
+		if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", exampleDir)); err != nil {
+			t.Fatalf("PackDir examples/%s failed: %v", exampleDir, err)
+		}
 	}
 }
 
