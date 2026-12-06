@@ -15,7 +15,7 @@
 ## 2. 项目目录与模块约定
 
 * `cmd/server`：Server 可执行入口，仅负责参数解析、装配依赖与优雅退出。
-* `cmd/host`：Host 可执行入口，提供 `keygen` 与 `run` 子命令。
+* `cmd/host`：Host 可执行入口，提供 `keygen`、`publish` 与 `run` 子命令。
 * `internal/auth`：P-256 密钥对（PEM 读写）、压缩公钥编码（`host_id`）、防重放签名与验签逻辑。
 * `internal/bundle`：前端目录打包为确定性 Zip、SHA-256 计算、Zip 炸弹与 Zip Slip 路径穿越防护、基于 SHA-256 的内容寻址缓存（CAS）。
 * `internal/filesvc`：Host 侧沙盒化只读文件浏览、防解压炸弹缩略图预览与流式下载 RPC 服务。

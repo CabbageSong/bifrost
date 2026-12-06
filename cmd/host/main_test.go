@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,9 +18,11 @@ import (
 	"github.com/p2p-web/p2p-web/internal/auth"
 	"github.com/p2p-web/p2p-web/internal/bundle"
 	"github.com/p2p-web/p2p-web/internal/filesvc"
+	"github.com/p2p-web/p2p-web/internal/protocol"
 	"github.com/p2p-web/p2p-web/internal/room"
 	"github.com/p2p-web/p2p-web/internal/rpc"
 	"github.com/p2p-web/p2p-web/internal/server"
+	"github.com/p2p-web/p2p-web/internal/ws"
 )
 
 func TestHostLoopAutoReconnectsOnDisconnect(t *testing.T) {
@@ -251,8 +255,128 @@ func TestBuildHostRPCRouterWithFileServiceAndAuth(t *testing.T) {
 		t.Fatalf("expected unauthenticated fs.list to succeed when password is empty: %v", err)
 	}
 
-	// 6. Verify examples/file-browser packs cleanly as a self-contained static bundle.
+	// 6. Verify examples/file-browser and examples/static-local pack cleanly.
 	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "file-browser")); err != nil {
 		t.Fatalf("PackDir examples/file-browser failed: %v", err)
+	}
+	if _, _, err := bundle.PackDir(filepath.Join("..", "..", "examples", "static-local")); err != nil {
+		t.Fatalf("PackDir examples/static-local failed: %v", err)
+	}
+}
+
+func TestHostPublishOneShotAndReusesCache(t *testing.T) {
+	privKey, _ := auth.GenerateKey()
+	hostID := auth.EncodeHostID(&privKey.PublicKey)
+
+	p2pKey, _ := auth.GenerateKey()
+	p2pHostID := auth.EncodeHostID(&p2pKey.PublicKey)
+
+	webDir := filepath.Join("..", "..", "examples", "static-local")
+	zipBytes, bundleSHA, err := bundle.PackDir(webDir)
+	if err != nil {
+		t.Fatalf("PackDir examples/static-local failed: %v", err)
+	}
+
+	rooms, err := room.NewManagerWithBindings(map[string]room.Binding{
+		"local":    {HostID: hostID, Mode: protocol.RoomModeStatic},
+		"p2p-only": {HostID: p2pHostID, Mode: protocol.RoomModeP2P},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	store, err := bundle.NewStore(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rooms.SetStateFile(filepath.Join(cacheDir, "static_rooms.json"))
+
+	srv := server.New(server.Config{
+		BaseDomain:       "example.com",
+		DisableRateLimit: true,
+		Logger:           log.New(io.Discard, "", 0),
+	}, rooms, store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	wsBase, httpBase, err := deriveURLs(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First publish: cache miss -> uploads zip and exits cleanly without waiting forever.
+	if _, err := runSingleSession(context.Background(), hostLoopConfig{
+		privKey:   privKey,
+		hostID:    hostID,
+		wsBase:    wsBase,
+		httpBase:  httpBase,
+		zipBytes:  zipBytes,
+		bundleSHA: bundleSHA,
+		mode:      protocol.RoomModeStatic,
+		oneShot:   true,
+		logger:    log.New(io.Discard, "", 0),
+	}); err != nil {
+		t.Fatalf("first static publish failed: %v", err)
+	}
+
+	// Verify room remains reachable via HTTP with no host daemon running.
+	req, _ := http.NewRequest("GET", ts.URL+"/", nil)
+	req.Host = "local.example.com"
+	roomRes, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(roomRes.Body)
+	_ = roomRes.Body.Close()
+	if roomRes.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "纯本地静态前端 Room") {
+		t.Fatalf("unexpected GET local.example.com status=%d", roomRes.StatusCode)
+	}
+
+	// Second publish: cache hit -> completes without upload.
+	if _, err := runSingleSession(context.Background(), hostLoopConfig{
+		privKey:   privKey,
+		hostID:    hostID,
+		wsBase:    wsBase,
+		httpBase:  httpBase,
+		zipBytes:  zipBytes,
+		bundleSHA: bundleSHA,
+		mode:      protocol.RoomModeStatic,
+		oneShot:   true,
+		logger:    log.New(io.Discard, "", 0),
+	}); err != nil {
+		t.Fatalf("second static publish (cache hit) failed: %v", err)
+	}
+
+	// Signaling on static room returns P2P_DISABLED.
+	sigConn, err := ws.Dial(context.Background(), wsBase+server.PathClientSignal, http.Header{
+		"Host":   []string{"local.example.com"},
+		"Origin": []string{"http://local.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errMsg protocol.Message
+	if err := sigConn.ReadJSON(&errMsg); err != nil {
+		t.Fatal(err)
+	}
+	_ = sigConn.Close()
+	if errMsg.Type != protocol.TypeError || errMsg.Code != protocol.ErrCodeP2PDisabled {
+		t.Fatalf("expected P2P_DISABLED on static room signal, got %+v", errMsg)
+	}
+
+	// Publishing static mode to a p2p-only room returns permanent error.
+	_, pubP2PErr := runSingleSession(context.Background(), hostLoopConfig{
+		privKey:   p2pKey,
+		hostID:    p2pHostID,
+		wsBase:    wsBase,
+		httpBase:  httpBase,
+		zipBytes:  zipBytes,
+		bundleSHA: bundleSHA,
+		mode:      protocol.RoomModeStatic,
+		oneShot:   true,
+		logger:    log.New(io.Discard, "", 0),
+	})
+	if !errors.Is(pubP2PErr, errPermanentServerError) {
+		t.Fatalf("expected errPermanentServerError on mode mismatch, got %v", pubP2PErr)
 	}
 }

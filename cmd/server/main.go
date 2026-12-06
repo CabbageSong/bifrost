@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -47,6 +48,15 @@ func main() {
 	store, err := bundle.NewStore(*cacheDir)
 	if err != nil {
 		logger.Fatalf("failed to initialize bundle cache %q: %v", *cacheDir, err)
+	}
+
+	rooms.SetStateFile(filepath.Join(*cacheDir, "static_rooms.json"))
+	restored, err := rooms.LoadStaticState(store.Has)
+	if err != nil {
+		logger.Fatalf("failed to load static room state: %v", err)
+	}
+	if restored > 0 {
+		logger.Printf("restored %d published static room(s) from cache state", restored)
 	}
 
 	var iceServers []protocol.ICEServer

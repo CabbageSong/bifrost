@@ -34,6 +34,7 @@ p2p-web/
 ├── sdk/                 # 浏览器端零依赖 ES Module 基础库 (p2p-sdk.js) 与自动化测试
 ├── examples/
 │   ├── hello-web/       # 基础 P2P Ping 演示页
+│   ├── static-local/    # 纯本地静态 Room 示例（无 P2P，host publish 一次发布即离线）
 │   └── file-browser/    # 完整示例：鉴权登录、目录浏览、缩略图预览与防 OOM 大文件流式下载
 ├── docs/                # 架构、SDK、部署与路线图文档
 ├── AGENTS.md
@@ -59,11 +60,13 @@ go run ./cmd/host keygen -out ./host.key
 
 ### 3. 配置房间绑定并启动 Server
 
-创建一个绑定配置文件 `rooms.json`：
+创建一个绑定配置文件 `rooms.json`（兼容 `"room": "host_id"` 简写及带 `"mode"` / `"static_dir"` 的对象写法）：
 
 ```json
 {
-  "demo": "<上一步打印的 host_id>"
+  "demo": "<上一步打印的 host_id>",
+  "local": { "host_id": "<静态发布用的 host_id>", "mode": "static" },
+  "docs": { "static_dir": "./examples/static-local" }
 }
 ```
 
@@ -90,7 +93,18 @@ go run ./cmd/host run \
 
 Host 会自动将 `./examples/file-browser` 打包为 zip 并计算 SHA-256，携带防重放签名连接 Server；若 Server 缓存未命中，会自动上传并激活房间。也可先用 `-web-dir ./examples/hello-web` 测试基础信令与 P2P Ping。
 
-### 5. 访问静态页面
+### 5. 一次性发布纯本地静态 Room（无需后台保活）
+
+若某个 Room 只需要纯静态前端（无需 P2P DataChannel），使用 `publish` 子命令一次性上传发布即可退出：
+
+```bash
+go run ./cmd/host publish \
+  -key ./local.key \
+  -server http://127.0.0.1:8080 \
+  -web-dir ./examples/static-local
+```
+
+### 6. 访问静态页面
 
 ```bash
 curl -H "Host: demo.example.com" http://127.0.0.1:8080/

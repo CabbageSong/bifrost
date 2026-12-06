@@ -15,14 +15,21 @@ const (
 )
 
 const (
+	RoomModeP2P    = "p2p"
+	RoomModeStatic = "static"
+)
+
+const (
 	ErrCodeInvalidMessage   = "INVALID_MESSAGE"
 	ErrCodeInvalidSignature = "INVALID_SIGNATURE"
 	ErrCodeTimestampExpired = "TIMESTAMP_EXPIRED"
 	ErrCodeReplayDetected   = "REPLAY_DETECTED"
 	ErrCodeHostNotBound     = "HOST_NOT_BOUND"
+	ErrCodeModeNotAllowed   = "MODE_NOT_ALLOWED"
 	ErrCodeRoomOffline      = "ROOM_OFFLINE"
 	ErrCodeRoomNotFound     = "ROOM_NOT_FOUND"
 	ErrCodeRoomFull         = "ROOM_FULL"
+	ErrCodeP2PDisabled      = "P2P_DISABLED"
 	ErrCodeUploadFailed     = "UPLOAD_FAILED"
 )
 
@@ -40,6 +47,7 @@ type Message struct {
 	BundleSHA256 string `json:"bundle_sha256,omitempty"`
 	Timestamp    int64  `json:"timestamp,omitempty"`
 	Signature    string `json:"signature,omitempty"`
+	Mode         string `json:"mode,omitempty"`
 
 	// Server upload / registered responses
 	UploadToken string `json:"upload_token,omitempty"`

@@ -14,10 +14,12 @@
   "type": "register",
   "host_id": "<compressed P-256 public key hex>",
   "bundle_sha256": "<64-char lowercase hex>",
+  "mode": "p2p",
   "timestamp": 1733200000,
   "signature": "<ECDSA ASN.1/DER signature unpadded base64url>"
 }
 ```
+`mode` 为可选字段：`"p2p"`（默认，需要长连接保活并转发 WebRTC 信令）或 `"static"`（一次性上传/激活纯静态 Room，Server 持久化至 `static_rooms.json` 后 Host 即可退出）。
 签名原文固定为：`bundle_sha256 + "|" + strconv.FormatInt(timestamp, 10)`，使用 SHA-256 摘要与 P-256 私钥签名。
 
 **Server → Host：`upload_required`（缓存未命中时）**
@@ -35,7 +37,8 @@ Host 随后通过 `POST /_p2p/host/bundle`（请求头携带 `X-Upload-Token: <u
 {
   "type": "registered",
   "room_id": "demo",
-  "bundle_sha256": "<64-char lowercase hex>"
+  "bundle_sha256": "<64-char lowercase hex>",
+  "mode": "p2p"
 }
 ```
 
@@ -47,10 +50,13 @@ Host 随后通过 `POST /_p2p/host/bundle`（请求头携带 `X-Upload-Token: <u
   "message": "signature verification failed"
 }
 ```
+常见错误码包括：`INVALID_MESSAGE`、`HOST_NOT_BOUND`、`MODE_NOT_ALLOWED`、`INVALID_SIGNATURE`、`TIMESTAMP_EXPIRED`、`REPLAY_DETECTED`、`UPLOAD_FAILED`。
 
 ### 1.2 Client 信令通道（`WSS /_p2p/signal`）
 
 Client 访问子域名 `https://{room_id}.example.com` 后，连接同域 `wss://{room_id}.example.com/_p2p/signal`。
+
+若目标房间为纯静态无 P2P 模式（`mode: "static"` 或 `static_dir`），Server 将直接返回 `error` 消息（`"code": "P2P_DISABLED"`）并关闭连接；若房间未绑定则返回 `ROOM_NOT_FOUND`，若 P2P Host 当前离线则返回 `ROOM_OFFLINE`。
 
 **Server → Client：`ready`**
 ```json

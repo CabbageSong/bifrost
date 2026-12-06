@@ -95,7 +95,9 @@ Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须*
 
 ---
 
-## 3. 内网 Host 部署示例（文件浏览器）
+## 3. 内网 Host 与纯静态 Room 部署示例
+
+### 3.1 P2P 动态房间（文件浏览器）
 
 1. 在内网主机生成 P-256 密钥并获取 `host_id`：
 
@@ -125,6 +127,39 @@ Caddy 默认自动透传 `Host`、`Upgrade` 与 `X-Forwarded-For`，但**必须*
 
 浏览器（Chromium 内核，如 Chrome / Edge）访问 `https://files.example.com` 即可登录、浏览目录、预览缩略图并通过 File System Access API 流式下载任意体积的大文件。
 
+### 3.2 纯本地静态 Room（无 P2P、无需后台保活）
+
+若某个应用仅需静态网页分发并在浏览器本地完成计算（不需要 WebRTC DataChannel 与后台常驻 Host），支持两种配置方式：
+
+* **方式 A：远程一次性发布（推荐，复用 P-256 签名与 CAS 缓存）**
+  在 `rooms.json` 中显式限定或允许 `static` 模式（省略 `"mode"` 时同时兼容 `p2p`/`static`）：
+
+  ```json
+  {
+    "local": { "host_id": "<host_id>", "mode": "static" }
+  }
+  ```
+
+  然后执行一次性发布命令，校验上传并激活后即退出 `0`，Server 会将状态持久化到 `{cache_dir}/static_rooms.json` 并保护对应包不被 LRU GC 淘汰：
+
+  ```bash
+  ./host publish \
+    -key /etc/p2p-web/local.key \
+    -server https://signal.example.com \
+    -web-dir ./examples/static-local
+  ```
+
+* **方式 B：Server 本机目录直挂（`static_dir`）**
+  若静态目录位于 Server 本机，可直接在 `rooms.json` 指向目录（无需 `host_id` 与信令连接）：
+
+  ```json
+  {
+    "docs": { "static_dir": "/var/www/docs" }
+  }
+  ```
+
+> **提示**：Server 对两种纯静态房间均会自动拒绝 `WSS /_p2p/signal` 握手（返回错误码 `P2P_DISABLED`），并保持正常的 SPA 路由回退与 Origin 隔离。
+
 ---
 
 ## 4. 监控指标（Prometheus）与运维调优
@@ -134,7 +169,8 @@ Server 在 `GET /_p2p/metrics` 暴露标准 Prometheus Text 格式指标；生�
 | 指标名 | 类型 | 含义 |
 | :--- | :--- | :--- |
 | `p2pweb_bound_rooms` | gauge | `rooms.json` 配置的绑定房间总数 |
-| `p2pweb_online_rooms` | gauge | 当前在线房间数 |
+| `p2pweb_online_rooms` | gauge | 当前在线的 P2P 房间数 |
+| `p2pweb_static_rooms` | gauge | 已持久化的静态模式房间及本地目录房间总数 |
 | `p2pweb_signaling_clients` | gauge | 当前正在进行 WebRTC 握手的信令客户端数 |
 | `p2pweb_http_static_requests_total` | counter | 静态资源与 SPA 请求总数 |
 | `p2pweb_host_registrations_total` | counter | 鉴权通过的 Host 注册次数 |

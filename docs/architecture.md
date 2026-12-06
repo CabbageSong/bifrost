@@ -49,26 +49,28 @@ flowchart LR
 
 1. 部署者在 Host 端生成 P-256 密钥对，Host 输出压缩公钥编码作为 `host_id`。
 2. 部署者在 Server 侧将 `host_id` 绑定到预置的 `room_id`。
-3. 部署者启动 Host 注册流程：
+3. 部署者启动 Host 注册流程（支持常驻 P2P 模式 `p2p` 与一次性静态发布模式 `static`）：
    * Host 将本地静态前端目录打包为 Zip，计算其 `bundle_sha256`（十六进制小写）。
    * Host 使用 P-256 私钥对 `bundle_sha256 + "|" + unix_timestamp` 进行 ECDSA 签名。
-   * Host 通过 WebSocket 连接 Server（`/_p2p/host/register`），发送 `host_id`、`bundle_sha256`、`timestamp` 与 `signature`。
+   * Host 通过 WebSocket 连接 Server（`/_p2p/host/register`），发送 `host_id`、`bundle_sha256`、`mode`（省略默认 `p2p`）、`timestamp` 与 `signature`。
 4. Server 校验流程：
    * 校验 `timestamp` 与当前服务器时间差在允许窗口内（默认 `±60s`），并通过窗口内签名去重缓存拦截重复重放的注册报文。
-   * 根据 `host_id` 查询绑定表获取对应的 `room_id`，并使用 `host_id` 公钥验签。
+   * 根据 `host_id` 查询绑定表获取对应的 `room_id`，验证 `mode` 是否符合该房间的绑定策略（不符返回 `MODE_NOT_ALLOWED`），并使用 `host_id` 公钥验签。
    * 查询本地按 `sha256` 索引的静态包缓存（CAS）：
-     * **命中**：直接将 `room_id` 指向该 `bundle_sha256` 并置为 `ONLINE`，回复 `registered`。
+     * **命中**：若为 `p2p` 模式则将房间置为 `ONLINE`（Host 断开即下线）；若为 `static` 模式则持久化至 `{cache_dir}/static_rooms.json` 并回复 `registered`（Host 即可退出，无需后台保活，且该 SHA-256 受缓存 GC 保护）。
      * **未命中**：生成一次性 `upload_token`，回复 `upload_required`。
 5. 按需上传与安全校验：
    * Host 收到 `upload_required` 后，通过 `POST /_p2p/host/bundle` 携带 `upload_token` 上传 Zip 压缩包。
    * Server 校验上传流的实际 `sha256` 与声明一致，限制压缩体积（默认 ≤ 50MB）与解压后总体积（默认 ≤ 200MB），拦截包含 `..`、绝对路径或 `_p2p` 目录的 Zip 条目（防 Zip Slip），验证通过后原子落盘至缓存目录（`-cache-dir`，默认 `./data/bundles/{sha256}/`）。
-   * Server 激活房间并通知 Host `registered`。
+   * Server 激活房间（P2P 在线或持久化静态房间）并通知 Host `registered`。
+
+> **服务器本地静态目录模式（`static_dir`）**：若纯本地前端目录直接位于 Server 本机，也可在 `rooms.json` 中为房间配置 `{"static_dir": "/path/to/dist"}`，无需 Host 密钥或信令交互，Server 直接按子域名安全托管该目录并支持 SPA 回退（拒绝软链接逃逸）。
 
 ### 2.2 Client 访问与 WebRTC 建联
 
-1. Client 访问 `https://{room_id}.example.com/`，Server 原样返回缓存目录 `{cache_dir}/{active_sha256}/index.html` 及其引用的静态资源。
-2. 页面中的 `p2p-sdk.js` 连接同域信令接口 `wss://{room_id}.example.com/_p2p/signal`。
-3. Server 确认该 `room_id` 在线后，为该浏览器会话分配临时 `client_id`，返回 `ready`（含 `client_id` 与 STUN `ice_servers`）。
+1. Client 访问 `https://{room_id}.example.com/`，Server 原样返回对应静态目录/缓存目录中的 `index.html` 及其引用的静态资源。
+2. 对纯前端静态应用（`mode: "static"` 或 `static_dir`），页面直接在浏览器本地运行即可，无需连接信令或任何后台保活进程；若客户端尝试连接 `wss://{room_id}.example.com/_p2p/signal`，Server 会明确返回 `P2P_DISABLED`。
+3. 对 P2P 房间，页面中的 `p2p-sdk.js` 连接同域信令接口 `wss://{room_id}.example.com/_p2p/signal`，Server 确认 `room_id` 有在线 P2P Host 后分配临时 `client_id`，返回 `ready`（含 `client_id` 与 STUN `ice_servers`）。
 4. Client 创建 `RTCPeerConnection` 与默认控制信道 `DataChannel("rpc")`，发送 `OFFER`；Server 透明转发给对应 Host。
 5. Host 创建 `RTCPeerConnection` 回复 `ANSWER`，双方通过 Server 完成 Trickle ICE 候选交换。
 6. P2P 建联成功且 `rpc` 通道打开后，Client 与 Server 的信令 WebSocket 即可断开；后续所有业务交互与用户登录鉴权完全在 DataChannel 内点对点完成。
@@ -86,7 +88,7 @@ Server 从 HTTP 请求的 `Host` 头解析子域名 `room_id`（基于配置的 
 * **静态托管与 SPA 回退**：
   * 除 `/_p2p/*` 外，所有 GET/HEAD 请求均直接映射到 `{cache_dir}/{active_sha256}/`，绝不修改 HTML 内容。
   * 当请求路径未命中静态文件时：若路径末尾带有静态资源后缀（如 `.js`, `.css`, `.png`, `.jpg`, `.svg`, `.ico`, `.wasm`, `.json`, `.map`, `.woff2` 等），返回 `404 Not Found`；否则回退返回 `index.html`（HTTP `200`）。
-  * 房间未绑定返回 `404`；房间已绑定但 Host 离线返回 `503 Service Unavailable`。
+  * 房间未绑定返回 `404`；P2P 房间已绑定但 Host 离线返回 `503 Service Unavailable`；已发布的 `static` 房间与 `static_dir` 房间无需 Host 在线，持续返回静态资源（`200`）。
 
 ## 4. DataChannel 传输层架构
 

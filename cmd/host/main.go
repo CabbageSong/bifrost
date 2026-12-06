@@ -39,6 +39,8 @@ func main() {
 		runKeygen(os.Args[2:])
 	case "run":
 		runHost(os.Args[2:])
+	case "publish":
+		runPublish(os.Args[2:])
 	default:
 		usage()
 		os.Exit(1)
@@ -48,6 +50,7 @@ func main() {
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage:\n")
 	fmt.Fprintf(os.Stderr, "  host keygen -out ./host.key\n")
+	fmt.Fprintf(os.Stderr, "  host publish -key ./host.key -server http://127.0.0.1:8080 -web-dir ./examples/static-local\n")
 	fmt.Fprintf(os.Stderr, "  host run -key ./host.key -server http://127.0.0.1:8080 -web-dir ./examples/file-browser -share-dir ./shared -password secret\n")
 }
 
@@ -76,12 +79,90 @@ type hostLoopConfig struct {
 	httpBase       string
 	zipBytes       []byte
 	bundleSHA      string
+	mode           string
+	oneShot        bool
 	p2pMgr         *p2p.Manager
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 	readTimeout    time.Duration
 	logger         *log.Logger
 	onRegistered   func(roomID string)
+}
+
+type preparedHostBundle struct {
+	privKey   *ecdsa.PrivateKey
+	hostID    string
+	zipBytes  []byte
+	bundleSHA string
+	wsBase    string
+	httpBase  string
+}
+
+func prepareHostBundle(keyPath, serverURL, webDir string, logger *log.Logger) (preparedHostBundle, error) {
+	privKey, err := auth.LoadPrivateKeyPEM(keyPath)
+	if err != nil {
+		return preparedHostBundle{}, fmt.Errorf("load private key failed: %w", err)
+	}
+	hostID := auth.EncodeHostID(&privKey.PublicKey)
+
+	zipBytes, bundleSHA, err := bundle.PackDir(webDir)
+	if err != nil {
+		return preparedHostBundle{}, fmt.Errorf("pack web dir %q failed: %w", webDir, err)
+	}
+	logger.Printf("packed %q: %d bytes, sha256=%s", webDir, len(zipBytes), bundleSHA)
+
+	wsBase, httpBase, err := deriveURLs(serverURL)
+	if err != nil {
+		return preparedHostBundle{}, fmt.Errorf("invalid server URL %q: %w", serverURL, err)
+	}
+
+	return preparedHostBundle{
+		privKey:   privKey,
+		hostID:    hostID,
+		zipBytes:  zipBytes,
+		bundleSHA: bundleSHA,
+		wsBase:    wsBase,
+		httpBase:  httpBase,
+	}, nil
+}
+
+func runPublish(args []string) {
+	fs := flag.NewFlagSet("publish", flag.ExitOnError)
+	keyPath := fs.String("key", "./host.key", "path to P-256 private key PEM")
+	serverURL := fs.String("server", "http://127.0.0.1:8080", "base URL of signaling server (http:// or https://)")
+	webDir := fs.String("web-dir", "./examples/static-local", "directory containing static frontend files (must include index.html)")
+	timeout := fs.Duration("timeout", 60*time.Second, "maximum duration for static room publish")
+	_ = fs.Parse(args)
+
+	logger := log.New(os.Stdout, "[host] ", log.LstdFlags)
+	prep, err := prepareHostBundle(*keyPath, *serverURL, *webDir, logger)
+	if err != nil {
+		logger.Fatalf("%v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
+	}
+
+	_, err = runSingleSession(ctx, hostLoopConfig{
+		privKey:     prep.privKey,
+		hostID:      prep.hostID,
+		wsBase:      prep.wsBase,
+		httpBase:    prep.httpBase,
+		zipBytes:    prep.zipBytes,
+		bundleSHA:   prep.bundleSHA,
+		mode:        protocol.RoomModeStatic,
+		oneShot:     true,
+		readTimeout: 75 * time.Second,
+		logger:      logger,
+	})
+	if err != nil {
+		logger.Fatalf("publish static room failed: %v", err)
+	}
 }
 
 func runHost(args []string) {
@@ -102,22 +183,16 @@ func runHost(args []string) {
 		logger.Fatalf("invalid -stun configuration: %v", err)
 	}
 
-	privKey, err := auth.LoadPrivateKeyPEM(*keyPath)
+	prep, err := prepareHostBundle(*keyPath, *serverURL, *webDir, logger)
 	if err != nil {
-		logger.Fatalf("load private key failed: %v", err)
+		logger.Fatalf("%v", err)
 	}
-	hostID := auth.EncodeHostID(&privKey.PublicKey)
-
-	zipBytes, bundleSHA, err := bundle.PackDir(*webDir)
-	if err != nil {
-		logger.Fatalf("pack web dir %q failed: %v", *webDir, err)
-	}
-	logger.Printf("packed %q: %d bytes, sha256=%s", *webDir, len(zipBytes), bundleSHA)
-
-	wsURL, httpBase, err := deriveURLs(*serverURL)
-	if err != nil {
-		logger.Fatalf("invalid server URL %q: %v", *serverURL, err)
-	}
+	privKey := prep.privKey
+	hostID := prep.hostID
+	zipBytes := prep.zipBytes
+	bundleSHA := prep.bundleSHA
+	wsURL := prep.wsBase
+	httpBase := prep.httpBase
 
 	var fileService *filesvc.Service
 	if strings.TrimSpace(*shareDir) != "" {
@@ -320,7 +395,11 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 		return false, fmt.Errorf("connect to server: %w", err)
 	}
 	defer conn.Close()
-	conn.SetReadTimeout(cfg.readTimeout)
+	readTimeout := cfg.readTimeout
+	if readTimeout <= 0 {
+		readTimeout = 75 * time.Second
+	}
+	conn.SetReadTimeout(readTimeout)
 
 	if cfg.p2pMgr != nil {
 		cfg.p2pMgr.SetSignalSender(func(out protocol.Message) error {
@@ -352,6 +431,7 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 		Type:         protocol.TypeRegister,
 		HostID:       cfg.hostID,
 		BundleSHA256: cfg.bundleSHA,
+		Mode:         cfg.mode,
 		Timestamp:    ts,
 		Signature:    sig,
 	}); err != nil {
@@ -378,9 +458,16 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 
 		case protocol.TypeRegistered:
 			registered = true
-			cfg.logger.Printf("room %q is now ONLINE (bundle sha256=%s)", msg.RoomID, msg.BundleSHA256)
+			if cfg.mode == protocol.RoomModeStatic {
+				cfg.logger.Printf("room %q published in static mode (bundle sha256=%s, no keepalive needed)", msg.RoomID, msg.BundleSHA256)
+			} else {
+				cfg.logger.Printf("room %q is now ONLINE (bundle sha256=%s)", msg.RoomID, msg.BundleSHA256)
+			}
 			if cfg.onRegistered != nil {
 				cfg.onRegistered(msg.RoomID)
+			}
+			if cfg.oneShot {
+				return true, nil
 			}
 
 		case protocol.TypeOffer:
@@ -403,7 +490,7 @@ func runSingleSession(ctx context.Context, cfg hostLoopConfig) (registered bool,
 			}
 
 		case protocol.TypeError:
-			if msg.Code == protocol.ErrCodeHostNotBound {
+			if msg.Code == protocol.ErrCodeHostNotBound || msg.Code == protocol.ErrCodeModeNotAllowed {
 				return registered, fmt.Errorf("%w [%s]: %s", errPermanentServerError, msg.Code, msg.Message)
 			}
 			return registered, fmt.Errorf("server returned error [%s]: %s", msg.Code, msg.Message)
@@ -469,8 +556,15 @@ func uploadBundle(ctx context.Context, uploadURL, token string, zipBytes []byte)
 	req.Header.Set("Content-Type", "application/zip")
 	req.Header.Set("X-Upload-Token", token)
 
+	timeout := 60 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 {
+			timeout = remaining
+		}
+	}
+
 	uploadClient := &http.Client{
-		Timeout: 60 * time.Second,
+		Timeout: timeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

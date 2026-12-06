@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>p2p-web 纯本地静态 Room 示例</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --border: #334155;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --border: #cbd5e1;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    main {
+      max-width: 780px;
+      margin: 36px auto;
+      padding: 0 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: color-mix(in srgb, var(--accent) 18%, transparent);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    textarea {
+      width: 100%;
+      box-sizing: border-box;
+      min-height: 140px;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    button {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--text);
+    }
+    pre {
+      margin: 10px 0 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-size: 13px;
+    }
+    .muted { color: var(--muted); font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <span class="badge">Static Mode / 无 P2P 保活</span>
+      <h1>纯本地静态前端 Room</h1>
+      <p class="muted">
+        本页面通过 <code>host publish</code>（或 Server 本地 <code>static_dir</code>）一次性发布并持久化静态资源。
+        Host 端无需常驻后台进程保活，所有计算与状态存储完全在浏览器本地完成。
+      </p>
+      <div class="row">
+        <button class="secondary" data-route="/">首页</button>
+        <button class="secondary" data-route="/tools/hash">SHA-256 摘要</button>
+        <button class="secondary" data-route="/tools/notes">本地便签</button>
+      </div>
+      <p class="muted" id="routeInfo"></p>
+    </div>
+
+    <div class="card">
+      <h2>本地文本 / 摘要 / 持久化工具</h2>
+      <textarea id="inputText" placeholder="在此输入任意文本（自动保存在浏览器 localStorage，不经过任何服务器）..."></textarea>
+      <div class="row">
+        <button id="hashBtn">计算 SHA-256</button>
+        <button id="formatJsonBtn" class="secondary">格式化 JSON</button>
+        <button id="clearBtn" class="secondary">清空</button>
+      </div>
+      <pre id="resultOut">就绪。</pre>
+    </div>
+  </main>
+
+  <script>
+    const STORAGE_KEY = 'p2p_web_static_local_note:' + location.host;
+    const inputEl = document.getElementById('inputText');
+    const resultEl = document.getElementById('resultOut');
+    const routeInfoEl = document.getElementById('routeInfo');
+
+    function renderRoute() {
+      routeInfoEl.textContent = `当前 Origin: ${location.origin} | SPA 路径: ${location.pathname}`;
+    }
+
+    document.querySelectorAll('button[data-route]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        history.pushState(null, '', btn.dataset.route);
+        renderRoute();
+      });
+    });
+    window.addEventListener('popstate', renderRoute);
+
+    inputEl.value = localStorage.getItem(STORAGE_KEY) || '';
+    inputEl.addEventListener('input', () => {
+      localStorage.setItem(STORAGE_KEY, inputEl.value);
+    });
+
+    document.getElementById('hashBtn').addEventListener('click', async () => {
+      if (!window.crypto || !window.crypto.subtle) {
+        resultEl.textContent = 'WebCrypto SHA-256 需要在安全上下文（HTTPS 或 localhost）下运行。';
+        return;
+      }
+      const data = new TextEncoder().encode(inputEl.value);
+      const digest = await crypto.subtle.digest('SHA-256', data);
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      resultEl.textContent = `SHA-256 (${data.length} bytes):\n${hex}`;
+    });
+
+    document.getElementById('formatJsonBtn').addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse(inputEl.value);
+        inputEl.value = JSON.stringify(parsed, null, 2);
+        localStorage.setItem(STORAGE_KEY, inputEl.value);
+        resultEl.textContent = 'JSON 格式化成功。';
+      } catch (err) {
+        resultEl.textContent = `JSON 解析失败: ${err.message}`;
+      }
+    });
+
+    document.getElementById('clearBtn').addEventListener('click', () => {
+      inputEl.value = '';
+      localStorage.removeItem(STORAGE_KEY);
+      resultEl.textContent = '已清空本地便签。';
+    });
+
+    renderRoute();
+  </script>
+</body>
+</html>

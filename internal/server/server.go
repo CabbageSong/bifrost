@@ -260,9 +260,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var boundRooms, onlineRooms, sigClients int
+	var boundRooms, onlineRooms, staticRooms, sigClients int
 	if s.rooms != nil {
-		boundRooms, onlineRooms, sigClients = s.rooms.Stats()
+		boundRooms, onlineRooms, staticRooms, sigClients = s.rooms.Stats()
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -273,9 +273,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP p2pweb_bound_rooms Total configured room bindings.\n")
 	fmt.Fprintf(w, "# TYPE p2pweb_bound_rooms gauge\n")
 	fmt.Fprintf(w, "p2pweb_bound_rooms %d\n", boundRooms)
-	fmt.Fprintf(w, "# HELP p2pweb_online_rooms Currently registered and online rooms.\n")
+	fmt.Fprintf(w, "# HELP p2pweb_online_rooms Currently registered and online P2P rooms.\n")
 	fmt.Fprintf(w, "# TYPE p2pweb_online_rooms gauge\n")
 	fmt.Fprintf(w, "p2pweb_online_rooms %d\n", onlineRooms)
+	fmt.Fprintf(w, "# HELP p2pweb_static_rooms Persisted or directory-backed non-P2P static rooms.\n")
+	fmt.Fprintf(w, "# TYPE p2pweb_static_rooms gauge\n")
+	fmt.Fprintf(w, "p2pweb_static_rooms %d\n", staticRooms)
 	fmt.Fprintf(w, "# HELP p2pweb_signaling_clients Active browser signaling WebSocket connections.\n")
 	fmt.Fprintf(w, "# TYPE p2pweb_signaling_clients gauge\n")
 	fmt.Fprintf(w, "p2pweb_signaling_clients %d\n", sigClients)
@@ -329,6 +332,16 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(msg.Mode))
+	if mode == "" {
+		mode = protocol.RoomModeP2P
+	}
+	if mode != protocol.RoomModeP2P && mode != protocol.RoomModeStatic {
+		authTimer.Stop()
+		_ = sendWSError(conn, protocol.ErrCodeInvalidMessage, "invalid room mode")
+		return
+	}
+
 	roomID, err := s.rooms.LookupRoomByHostID(hostID)
 	if err != nil {
 		authTimer.Stop()
@@ -355,8 +368,10 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stopKeepalive := s.startKeepalive(conn)
-	defer stopKeepalive()
+	if !s.rooms.CanRegisterMode(roomID, mode) {
+		_ = sendWSError(conn, protocol.ErrCodeModeNotAllowed, "requested registration mode is not allowed for this room")
+		return
+	}
 
 	s.metrics.hostRegistrationsTotal.Add(1)
 	s.rooms.ClaimRoomWithBundle(roomID, bundleSHA, conn)
@@ -364,18 +379,44 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 
 	if s.store.Has(bundleSHA) {
 		s.store.Touch(bundleSHA)
+		if mode == protocol.RoomModeStatic {
+			if err := s.rooms.PublishStaticRoomForSession(roomID, hostID, bundleSHA, conn); err != nil {
+				errCode := protocol.ErrCodeUploadFailed
+				if errors.Is(err, room.ErrModeNotAllowed) {
+					errCode = protocol.ErrCodeModeNotAllowed
+				}
+				_ = sendWSError(conn, errCode, err.Error())
+				return
+			}
+			s.log.Printf("room %q published in static mode (cache hit, sha256=%s)", roomID, bundleSHA[:12])
+			_ = conn.WriteJSON(protocol.Message{
+				Type:         protocol.TypeRegistered,
+				RoomID:       roomID,
+				BundleSHA256: bundleSHA,
+				Mode:         protocol.RoomModeStatic,
+			})
+			return
+		}
+
+		stopKeepalive := s.startKeepalive(conn)
+		defer stopKeepalive()
+
 		s.rooms.ActivateRoom(roomID, hostID, bundleSHA, conn)
 		s.log.Printf("room %q online (cache hit, sha256=%s)", roomID, bundleSHA[:12])
 		if err := conn.WriteJSON(protocol.Message{
 			Type:         protocol.TypeRegistered,
 			RoomID:       roomID,
 			BundleSHA256: bundleSHA,
+			Mode:         protocol.RoomModeP2P,
 		}); err != nil {
 			return
 		}
 	} else {
-		token := s.rooms.IssueUploadToken(roomID, hostID, bundleSHA, conn, s.cfg.UploadTokenTTL)
-		s.log.Printf("room %q cache miss (sha256=%s), requesting upload", roomID, bundleSHA[:12])
+		stopKeepalive := s.startKeepalive(conn)
+		defer stopKeepalive()
+
+		token := s.rooms.IssueUploadTokenForMode(roomID, hostID, bundleSHA, mode, conn, s.cfg.UploadTokenTTL)
+		s.log.Printf("room %q cache miss (mode=%s, sha256=%s), requesting upload", roomID, mode, bundleSHA[:12])
 		if err := conn.WriteJSON(protocol.Message{
 			Type:        protocol.TypeUploadRequired,
 			UploadToken: token,
@@ -385,14 +426,16 @@ func (s *Server) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Relay whitelisted signaling messages from active Host to targeted Client.
+	// Relay whitelisted signaling messages from active P2P Host to targeted Client.
 	for {
 		var in protocol.Message
 		if err := conn.ReadJSON(&in); err != nil {
-			s.log.Printf("room %q host disconnected: %v", roomID, err)
+			if mode == protocol.RoomModeP2P {
+				s.log.Printf("room %q host disconnected: %v", roomID, err)
+			}
 			return
 		}
-		if in.ClientID == "" {
+		if mode != protocol.RoomModeP2P || in.ClientID == "" {
 			continue
 		}
 		switch in.Type {
@@ -449,13 +492,18 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.maybePruneBundleCache()
-	s.log.Printf("room %q online (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
+	if pending.Mode == protocol.RoomModeStatic {
+		s.log.Printf("room %q published in static mode (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
+	} else {
+		s.log.Printf("room %q online (uploaded, sha256=%s)", pending.RoomID, pending.BundleSHA256[:12])
+	}
 
 	if pending.HostConn != nil {
 		_ = pending.HostConn.WriteJSON(protocol.Message{
 			Type:         protocol.TypeRegistered,
 			RoomID:       pending.RoomID,
 			BundleSHA256: pending.BundleSHA256,
+			Mode:         pending.Mode,
 		})
 	}
 
@@ -465,6 +513,7 @@ func (s *Server) handleHostBundleUpload(w http.ResponseWriter, r *http.Request) 
 		"status":        "registered",
 		"room_id":       pending.RoomID,
 		"bundle_sha256": pending.BundleSHA256,
+		"mode":          pending.Mode,
 	})
 }
 
@@ -490,6 +539,8 @@ func (s *Server) handleClientSignal(w http.ResponseWriter, r *http.Request, room
 			code = protocol.ErrCodeRoomNotFound
 		case errors.Is(err, room.ErrRoomFull):
 			code = protocol.ErrCodeRoomFull
+		case errors.Is(err, room.ErrP2PDisabled):
+			code = protocol.ErrCodeP2PDisabled
 		}
 		_ = sendWSError(conn, code, err.Error())
 		return
@@ -567,7 +618,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 	}
 	s.metrics.staticRequestsTotal.Add(1)
 
-	sha, err := s.rooms.GetBundleSHA(roomID)
+	sha, staticDir, _, err := s.rooms.ResolveStaticTarget(roomID)
 	if err != nil {
 		if errors.Is(err, room.ErrRoomNotFound) {
 			http.NotFound(w, r)
@@ -577,49 +628,100 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request, roomID, cl
 		return
 	}
 
-	bundleDir, err := s.store.Dir(sha)
-	if err != nil {
-		http.Error(w, "bundle unavailable", http.StatusServiceUnavailable)
-		return
+	var rootDir string
+	var checkSymlink bool
+	if staticDir != "" {
+		realRoot, err := filepath.EvalSymlinks(staticDir)
+		if err != nil {
+			http.Error(w, "static directory unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		rootDir = realRoot
+		checkSymlink = true
+	} else {
+		bundleDir, err := s.store.Dir(sha)
+		if err != nil {
+			http.Error(w, "bundle unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		rootDir = bundleDir
+	}
+
+	etagFor := func(relPath string, st os.FileInfo) string {
+		if sha != "" {
+			return bundleETag(sha, relPath)
+		}
+		return fmt.Sprintf(`"dir-%x-%x"`, st.ModTime().UnixNano(), st.Size())
 	}
 
 	rel := strings.TrimPrefix(cleanURLPath, "/")
+	if rel != "" {
+		targetPath := filepath.Join(rootDir, filepath.FromSlash(rel))
+		if !isSubPath(rootDir, targetPath) {
+			http.NotFound(w, r)
+			return
+		}
+		resolved, st, escaped, ok := statSafeStatic(rootDir, targetPath, checkSymlink)
+		if escaped {
+			http.NotFound(w, r)
+			return
+		}
+		if ok {
+			if st.Mode().IsRegular() {
+				serveStaticFile(w, r, resolved, etagFor(rel, st), path.Base(cleanURLPath) == "index.html")
+				return
+			}
+			if st.IsDir() {
+				dirIdx := filepath.Join(resolved, "index.html")
+				idxResolved, idxStat, idxEscaped, idxOK := statSafeStatic(rootDir, dirIdx, checkSymlink)
+				if idxEscaped {
+					http.NotFound(w, r)
+					return
+				}
+				if idxOK && idxStat.Mode().IsRegular() {
+					serveStaticFile(w, r, idxResolved, etagFor(rel+"/index.html", idxStat), true)
+					return
+				}
+			} else {
+				http.NotFound(w, r)
+				return
+			}
+		}
 
-	// Serve index.html directly for root path.
-	if rel == "" {
-		serveIndexHTML(w, r, bundleDir, sha)
-		return
-	}
-
-	targetPath := filepath.Join(bundleDir, filepath.FromSlash(rel))
-	if !isSubPath(bundleDir, targetPath) {
-		http.NotFound(w, r)
-		return
-	}
-
-	st, err := os.Stat(targetPath)
-	if err == nil && !st.IsDir() {
-		serveStaticFile(w, r, targetPath, bundleETag(sha, rel), path.Base(cleanURLPath) == "index.html")
-		return
-	}
-
-	// If it's a directory containing index.html, serve that directory's index.html.
-	if err == nil && st.IsDir() {
-		dirIdx := filepath.Join(targetPath, "index.html")
-		if idxStat, idxErr := os.Stat(dirIdx); idxErr == nil && !idxStat.IsDir() {
-			serveStaticFile(w, r, dirIdx, bundleETag(sha, rel+"/index.html"), true)
+		// Static asset extensions must return 404 instead of SPA fallback.
+		if hasStaticAssetExtension(cleanURLPath) {
+			http.NotFound(w, r)
 			return
 		}
 	}
 
-	// Static asset extensions must return 404 instead of SPA fallback.
-	if hasStaticAssetExtension(cleanURLPath) {
+	// SPA fallback to index.html without modifying HTML content.
+	idxPath := filepath.Join(rootDir, "index.html")
+	idxResolved, idxStat, escaped, ok := statSafeStatic(rootDir, idxPath, checkSymlink)
+	if escaped || !ok || !idxStat.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
+	serveStaticFile(w, r, idxResolved, etagFor("index.html", idxStat), true)
+}
 
-	// SPA fallback to index.html without modifying HTML content.
-	serveIndexHTML(w, r, bundleDir, sha)
+func statSafeStatic(rootDir, targetPath string, checkSymlink bool) (resolved string, st os.FileInfo, escaped, ok bool) {
+	resolved = targetPath
+	if checkSymlink {
+		var err error
+		resolved, err = filepath.EvalSymlinks(targetPath)
+		if err != nil {
+			return "", nil, false, false
+		}
+		if !isSubPath(rootDir, resolved) {
+			return "", nil, true, false
+		}
+	}
+	st, err := os.Stat(resolved)
+	if err != nil {
+		return "", nil, false, false
+	}
+	return resolved, st, false, true
 }
 
 func bundleETag(sha, relPath string) string {
@@ -628,10 +730,6 @@ func bundleETag(sha, relPath string) string {
 		prefix = prefix[:16]
 	}
 	return fmt.Sprintf(`"%s:%s"`, prefix, relPath)
-}
-
-func serveIndexHTML(w http.ResponseWriter, r *http.Request, bundleDir, sha string) {
-	serveStaticFile(w, r, filepath.Join(bundleDir, "index.html"), bundleETag(sha, "index.html"), true)
 }
 
 func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath, etag string, noCache bool) {
@@ -643,7 +741,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath, etag stri
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil || st.IsDir() {
+	if err != nil || !st.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
